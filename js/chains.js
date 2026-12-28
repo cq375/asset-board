@@ -1,6 +1,8 @@
 // 链上读取。只需要公开地址，永远不需要私钥或助记词。
-import { getJson, postJson, request, num, fromUnits, pool, sleep, chunk, UserError } from './util.js';
+import { getJson, postJson, num, fromUnits, pool, sleep, mk, UserError } from './util.js';
 import { llama } from './prices.js';
+import { hyperliquid, lighter } from './perpdex.js';
+import { indexersFor } from './indexers.js';
 
 // 免密钥模式能识别的链与主流代币（地址均已在链上核对过 symbol 和 decimals）。
 const EVM = {
@@ -34,8 +36,6 @@ const EVM = {
     'BTC.b': ['0x152b9d0FdC40C096757F570A51E494bd4b943E50', 8] } },
   hyperliquid: { name: 'HyperEVM', rpc: ['https://rpc.hyperliquid.xyz/evm'], coin: ['HYPE', 'coingecko:hyperliquid'], tokens: { WHYPE: ['0x5555555555555555555555555555555555555555', 18] } },
 };
-const ZERION_CHAIN = { 'binance-smart-chain': 'BNB Chain', avalanche: 'Avalanche', ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', solana: 'Solana', hyperevm: 'HyperEVM' };
-const ZERION_KIND = { deposit: '存入', loan: '借款', locked: '锁仓', staked: '质押', reward: '待领取', investment: '投资' };
 
 // ---------- 认地址 ----------
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -46,20 +46,31 @@ function b58bytes(s) {
   for (const c of s) { if (c !== '1') break; out.unshift(0); }
   return out;
 }
-/** 自动判断地址属于哪类链；认不出来返回 null。 */
+/** TON 地址是 48 位，自带校验码，抄错一位就认不出来。 */
+function isTon(s) {
+  if (!/^[EUk0][Qf][\w-]{46}$/.test(s)) return false;
+  const b = Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), c => c.charCodeAt(0));
+  let crc = 0;
+  for (const x of b.subarray(0, 34)) { crc ^= x << 8; for (let i = 0; i < 8; i++) crc = (crc & 0x8000 ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff; }
+  return b[34] === crc >> 8 && b[35] === (crc & 255);
+}
+const BASE58_KIND = { 0x41: 'tron', 0: 'btc', 5: 'btc', 0x1e: 'doge', 0x16: 'doge' };
+/**
+ * 自动判断地址属于哪类链；认不出来返回 null。
+ * Sui 地址和私钥长得一模一样（0x + 64 位），所以必须由用户写明 sui: 前缀，绝不自动猜。
+ */
 export function detectAddress(s) {
+  if (/^sui:0x[0-9a-fA-F]{64}$/i.test(s)) return 'sui';
   if (/^0x[0-9a-fA-F]{40}$/.test(s)) return 'evm';
   if (/^bc1[02-9ac-hj-np-z]{11,71}$/.test(s)) return 'btc';
+  if (isTon(s)) return 'ton';
   if (s.length < 26 || s.length > 44) return null;
   const b = b58bytes(s);
   if (!b) return null;
   if (b.length === 32) return 'solana';
-  if (b.length === 25) return b[0] === 0x41 ? 'tron' : b[0] === 0 || b[0] === 5 ? 'btc' : null;
-  return null;
+  return b.length === 25 ? BASE58_KIND[b[0]] || null : null;
 }
-export const KIND_NAME = { evm: 'EVM 钱包', solana: 'Solana', btc: 'Bitcoin', tron: 'Tron' };
-
-const mk = (symbol, amount, price, rest) => ({ symbol, amount, price, usd: price === null ? null : amount * price, verified: true, ...rest });
+export const KIND_NAME = { evm: 'EVM 钱包', solana: 'Solana', btc: 'Bitcoin', tron: 'Tron', sui: 'Sui', ton: 'TON', doge: 'Dogecoin' };
 
 // ---------- 各数据源 ----------
 async function rpcBatch(urls, calls) {
@@ -94,37 +105,6 @@ async function evmBasic(address) {
   return { warnings, items: found.map(({ pid, ...f }) => mk(f.symbol, f.amount, price(pid)?.price ?? null, { chain: f.chain, contract: f.contract, place: '钱包', src: 'basic' })) };
 }
 
-// Zerion 免费档有频率限制，所有请求排队走。
-let queue = Promise.resolve();
-const queued = fn => { const p = queue.then(fn); queue = p.catch(() => {}).then(() => sleep(400)); return p; };
-
-export async function zerion(address, apiKey) {
-  const items = [];
-  let url = `https://api.zerion.io/v1/wallets/${address}/positions/?currency=usd&sort=value&` + new URLSearchParams({ 'filter[positions]': 'no_filter', 'filter[trash]': 'only_non_trash' });
-  for (let page = 0; url && page < 10; page++) {
-    const r = await queued(() => request(url, { headers: { authorization: 'Basic ' + btoa(apiKey + ':'), accept: 'application/json' }, timeout: 40000 }));
-    if (r.status === 401) throw new UserError('Zerion Key 不对');
-    if (r.status === 429) throw new UserError('Zerion 免费额度暂时用完了');
-    if (!r.ok || !Array.isArray(r.json?.data)) throw new UserError(`Zerion 返回异常（${r.status}）`);
-    for (const p of r.json.data) {
-      const a = p.attributes, f = a.fungible_info || {}, chainId = p.relationships?.chain?.data?.id || '';
-      const app = a.application_metadata?.name || a.protocol || '';
-      if (/^hyperliquid/i.test(app)) continue; // Hyperliquid 单独直读，避免算两遍
-      const sign = a.position_type === 'loan' ? -1 : 1;
-      const amount = sign * num(a.quantity?.float), kind = ZERION_KIND[a.position_type];
-      if (!amount) continue;
-      items.push({
-        symbol: f.symbol || '?', amount, price: a.price ?? null, usd: typeof a.value === 'number' ? sign * Math.abs(a.value) : null,
-        chain: ZERION_CHAIN[chainId] || chainId, contract: f.implementations?.find(x => x.chain_id === chainId)?.address || undefined,
-        place: kind ? [app, kind].filter(Boolean).join(' · ') : '钱包', verified: f.flags?.verified === true, src: 'zerion',
-      });
-    }
-    const next = r.json.links?.next;
-    url = typeof next === 'string' && next.startsWith('https://api.zerion.io/') ? next : null;
-  }
-  return { items, warnings: [] };
-}
-
 const SOL_KNOWN = { EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 'USDC', Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 'USDT', So11111111111111111111111111111111111111112: 'SOL' };
 async function solanaBasic(address) {
   const r = await getJson(`https://lite-api.jup.ag/ultra/v1/holdings/${address}`);
@@ -140,7 +120,8 @@ async function solanaBasic(address) {
 }
 
 async function btc(address) {
-  const r = await getJson(`https://mempool.space/api/address/${address}`);
+  // 两家的返回格式一样，前一家连不上就换后一家。
+  const r = await getJson(`https://mempool.space/api/address/${address}`).catch(() => getJson(`https://blockstream.info/api/address/${address}`));
   const sats = [r.chain_stats, r.mempool_stats].reduce((s, x) => s + num(x.funded_txo_sum) - num(x.spent_txo_sum), 0);
   const price = await llama(['coingecko:bitcoin']);
   return { warnings: [], items: sats ? [mk('BTC', sats / 1e8, price('coingecko:bitcoin')?.price ?? null, { chain: 'Bitcoin', place: '钱包' })] : [] };
@@ -165,66 +146,84 @@ async function tron(address) {
   return { items, warnings: [] };
 }
 
-export async function hyperliquid(address) {
-  const info = body => postJson('https://api.hyperliquid.xyz/info', body);
-  const user = address.toLowerCase(), at = { chain: 'Hyperliquid' };
-  const [mode, spot, perp, vaults, stake] = await Promise.all([
-    info({ type: 'userAbstraction', user }), info({ type: 'spotClearinghouseState', user }), info({ type: 'clearinghouseState', user }),
-    info({ type: 'userVaultEquities', user }), info({ type: 'delegatorSummary', user }),
-  ]);
-  const items = [], warnings = [];
-  const balances = (spot.balances || []).filter(b => num(b.total));
-  const staked = num(stake?.delegated) + num(stake?.undelegated) + num(stake?.totalPendingWithdrawal);
-
-  // 现货价格表比较大，只有持有 USDC 以外的币时才拉。
-  let priceOf = t => (t === 0 ? 1 : null);
-  if (staked || balances.some(b => b.token !== 0)) {
-    const [meta, ctxs] = await info({ type: 'spotMetaAndAssetCtxs' });
-    const mark = new Map(ctxs.map(c => [c.coin, num(c.markPx)]));
-    const table = new Map([[0, 1]]);
-    for (const u of meta.universe) if (u.tokens[1] === 0 && mark.get(u.name) > 0 && !table.has(u.tokens[0])) table.set(u.tokens[0], mark.get(u.name));
-    priceOf = t => table.get(t) ?? null;
-  }
-  for (const b of balances) items.push(mk(b.coin, num(b.total), priceOf(b.token), { ...at, place: '现货' }));
-  if (staked) items.push(mk('HYPE', staked, priceOf(150), { ...at, place: '质押' }));
-  const vault = (vaults || []).reduce((s, v) => s + num(v.equity), 0);
-  if (vault) items.push(mk('USDC', vault, 1, { ...at, place: '金库' }));
-
-  // 合约：主盘 + 第三方盘（HIP-3）。没用过合约的地址跳过，省请求。
-  let states = [perp];
-  if (items.length || num(perp.marginSummary?.accountValue) || perp.assetPositions?.length) {
-    const dexs = (await info({ type: 'perpDexs' })).filter(Boolean).map(d => d.name);
-    states = states.concat(await pool(dexs, 4, dex => info({ type: 'clearinghouseState', user, dex })));
-  }
-  if (mode === 'unifiedAccount' || mode === 'portfolioMargin') {
-    // 统一账户：本金都在现货余额里，合约只需补上未实现盈亏。
-    const pnl = states.flatMap(s => s.assetPositions || []).reduce((s, p) => s + num(p.position?.unrealizedPnl), 0);
-    if (pnl) items.push(mk('USDC', pnl, 1, { ...at, place: '合约未实现盈亏' }));
-    if (mode === 'portfolioMargin') warnings.push({ text: 'Hyperliquid 是组合保证金模式，如果有借款，金额可能不准' });
-  } else {
-    const equity = states.reduce((s, x) => s + num(x.marginSummary?.accountValue), 0);
-    if (equity) items.push(mk('USDC', equity, 1, { ...at, place: '合约账户' }));
-  }
-  return { items, warnings };
+async function doge(address) {
+  const n = num((await getJson(`https://api.blockcypher.com/v1/doge/main/addrs/${address}/balance`)).final_balance) / 1e8;
+  const price = await llama(['coingecko:dogecoin']);
+  return { warnings: [], items: n ? [mk('DOGE', n, price('coingecko:dogecoin')?.price ?? null, { chain: 'Dogecoin', place: '钱包' })] : [] };
 }
 
+// Sui：官方 GraphQL 接口，一次拿到全部代币和质押。
+const SUI = '0x' + '2'.padStart(64, '0') + '::sui::SUI';
+const SUI_KNOWN = { [SUI]: 'SUI', '0xdba34672e30cb065b1f93e3ab55318768fd6fef66c15942c9f7cb846e2f900e7::usdc::USDC': 'USDC' };
+const SUI_QUERY = `query($a:SuiAddress!,$b:String,$s:String){address(address:$a){
+  balances(first:50,after:$b){pageInfo{hasNextPage endCursor} nodes{coinType{repr} totalBalance}}
+  objects(first:50,after:$s,filter:{type:"0x3::staking_pool::StakedSui"}){pageInfo{hasNextPage endCursor} nodes{contents{json}}}}}`;
+async function sui(address) {
+  const coins = new Map(); let staked = 0n, b = null, s = null, moreB = true, moreS = true;
+  for (let page = 0; (moreB || moreS) && page < 10; page++) {
+    const r = await postJson('https://graphql.mainnet.sui.io/graphql', { query: SUI_QUERY, variables: { a: address.slice(4), b, s } });
+    if (r.errors || !r.data) throw new UserError('Sui 节点拒绝了请求');
+    const x = r.data.address;
+    if (!x) break;
+    if (moreB) for (const n of x.balances.nodes) coins.set(n.coinType.repr, n.totalBalance);
+    if (moreS) for (const n of x.objects.nodes) staked += BigInt(n.contents?.json?.principal || 0);
+    moreB = moreB && x.balances.pageInfo.hasNextPage; moreS = moreS && x.objects.pageInfo.hasNextPage;
+    b = x.balances.pageInfo.endCursor; s = x.objects.pageInfo.endCursor;
+  }
+  const price = await llama([SUI, ...coins.keys()].map(t => 'sui:' + t));
+  const items = [], at = { chain: 'Sui' };
+  for (const [type, raw] of coins) {
+    const p = price('sui:' + type);
+    if (raw !== '0' && p?.decimals !== undefined) items.push(mk(SUI_KNOWN[type] || p.symbol || '?', fromUnits(raw, p.decimals), p.price, { ...at, place: '钱包', verified: !!SUI_KNOWN[type], contract: type === SUI ? undefined : type }));
+  }
+  if (staked) items.push(mk('SUI', fromUnits(staked, 9), price('sui:' + SUI)?.price ?? null, { ...at, place: '质押' }));
+  return { items, warnings: [] };
+}
+
+// TON：TonAPI 免费档大约每秒一次，所以依次请求。TON 币已改名 GRAM，按新名字显示。
+let tonQueue = Promise.resolve();
+function tonapi(path) {
+  const p = tonQueue.then(() => getJson('https://tonapi.io/v2/' + path));
+  tonQueue = p.catch(() => {}).then(() => sleep(1100));
+  return p;
+}
+async function ton(address) {
+  const [acc, jettons, staking, price] = await Promise.all([
+    tonapi(`accounts/${address}`), tonapi(`accounts/${address}/jettons?currencies=usd`), tonapi(`staking/nominator/${address}/pools`), llama(['coingecko:the-open-network']),
+  ]);
+  const usd = price('coingecko:the-open-network')?.price ?? null, at = { chain: 'TON' }, items = [];
+  if (num(acc.balance)) items.push(mk('GRAM', num(acc.balance) / 1e9, usd, { ...at, place: '钱包' }));
+  const staked = (staking.pools || []).reduce((t, p) => t + num(p.amount) + num(p.pending_deposit) + num(p.pending_withdraw) + num(p.ready_withdraw), 0) / 1e9;
+  if (staked) items.push(mk('GRAM', staked, usd, { ...at, place: '质押' }));
+  for (const j of jettons.balances || []) {
+    const p = num(j.price?.prices?.USD), n = fromUnits(j.balance, j.jetton.decimals);
+    if (n && p) items.push(mk(j.jetton.symbol || '?', n, p, { ...at, place: '钱包', contract: j.jetton.address, verified: j.jetton.verification === 'whitelist' }));
+  }
+  return { items, warnings: [] };
+}
+
+const SIMPLE = { btc, tron, doge, sui, ton };
+const directDex = (name, fn, address) => fn(address).catch(e => ({ items: [], positions: [], warnings: [{ chain: name, text: `${name} 没读到：${e.message}` }] }));
+
 /**
- * 读取一个钱包。zerionKey 有值时走完整模式（全部代币 + DeFi），失败自动退回基础模式。
- * reuse：半小时内的 Zerion 结果可以直接复用，节省免费额度。
+ * 读取一个钱包。填了 DeBank / Zerion Key 就走完整模式（全部代币 + DeFi），依次尝试，都失败才退回基础模式。
+ * reuse：半小时内的完整结果可以直接复用，节省额度。skip：用户已单独配置、不要重复计算的平台。
  */
-export async function readWallet(acc, { zerionKey, reuse }) {
-  if (acc.kind === 'btc') return btc(acc.address);
-  if (acc.kind === 'tron') return tron(acc.address);
+export async function readWallet(acc, { keys = {}, reuse, skip = [] } = {}) {
+  if (SIMPLE[acc.kind]) return SIMPLE[acc.kind](acc.address);
   const basic = () => (acc.kind === 'evm' ? evmBasic(acc.address) : solanaBasic(acc.address));
   const main = async () => {
-    if (!zerionKey) return basic();
-    if (reuse) return { items: reuse.items, warnings: [], zerionAt: reuse.at };
-    try { return { ...await zerion(acc.address, zerionKey), zerionAt: Date.now() }; } catch (e) {
-      const r = await basic();
-      return { ...r, warnings: [...r.warnings, { degraded: true, text: `${e.message}，这次只读到主流币` }] };
+    const sources = indexersFor(acc.kind, keys), failed = [];
+    if (!sources.length) return basic();
+    if (reuse) return { items: reuse.items, warnings: [], fullAt: reuse.at };
+    for (const x of sources) {
+      try { return { items: await x.read(acc.address, x.key, skip), warnings: failed.map(text => ({ text: `${text}，已自动换用 ${x.name}` })), fullAt: Date.now() }; }
+      catch (e) { failed.push(e.message); }
     }
+    const r = await basic();
+    return { ...r, warnings: [...r.warnings, { degraded: true, text: `${failed.join('；')}，这次只读到主流币` }] };
   };
   if (acc.kind === 'solana') return main();
-  const [m, hl] = await Promise.all([main(), hyperliquid(acc.address).catch(e => ({ items: [], warnings: [{ chain: 'Hyperliquid', text: `Hyperliquid 没读到：${e.message}` }] }))]);
-  return { ...m, items: [...m.items, ...hl.items], warnings: [...m.warnings, ...hl.warnings] };
+  const [m, ...dex] = await Promise.all([main(), directDex('Hyperliquid', hyperliquid, acc.address), directDex('Lighter', lighter, acc.address)]);
+  return { ...m, items: [m, ...dex].flatMap(x => x.items), warnings: [m, ...dex].flatMap(x => x.warnings), positions: dex.flatMap(x => x.positions) };
 }

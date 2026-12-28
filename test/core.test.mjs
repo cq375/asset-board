@@ -5,6 +5,7 @@ import { hmacHex, canonical } from '../js/sign.js';
 import { bookFromPairs } from '../js/prices.js';
 import { detectAddress } from '../js/chains.js';
 import { unwrapEarn } from '../js/exchanges.js';
+import { checkup } from '../js/health.js';
 import { emptyState, summarize, record, thin, change, fillGaps, assetKey } from '../js/portfolio.js';
 import { fromUnits, fmtMoney, fmtAmount } from '../js/util.js';
 
@@ -34,6 +35,11 @@ test('认地址', () => {
   assert.equal(detectAddress('TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'), 'tron');
   assert.equal(detectAddress('vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg'), 'solana');
   assert.equal(detectAddress('11111111111111111111111111111111'), 'solana');
+  assert.equal(detectAddress('DH5yaieqoZN36fDVciNyRueRGvGLR3mr7L'), 'doge');
+  assert.equal(detectAddress('EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N'), 'ton');
+  assert.equal(detectAddress('EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2M'), null); // 抄错一位
+  assert.equal(detectAddress('sui:0x' + 'a'.repeat(64)), 'sui');
+  assert.equal(detectAddress('0x' + 'a'.repeat(64)), null); // 可能是私钥，绝不自动当成 Sui 地址
   assert.equal(detectAddress('0x1234'), null);
   assert.equal(detectAddress('hello world'), null);
 });
@@ -82,10 +88,38 @@ test('涨跌：新添加的账户不算成盈利；记录不够时不显示', ()
   assert.equal(change(s, summarize(s), 7, now), null);
 });
 
-test('局部读取失败：沿用上次那一块，Zerion 失败时保留完整旧数据且不重复', () => {
-  const prev = { items: [{ symbol: 'USDT', usd: 10, place: 'U本位合约' }, { symbol: 'ETH', usd: 5, place: '钱包', chain: 'Base', src: 'zerion' }] };
+test('局部读取失败：沿用上次那一块，数据服务失败时保留完整旧数据且不重复', () => {
+  const prev = { items: [{ symbol: 'USDT', usd: 10, place: 'U本位合约' }, { symbol: 'ETH', usd: 5, place: '钱包', chain: 'Base', src: 'full' }] };
   const r = fillGaps({ items: [], warnings: [{ place: 'U本位合约', text: 'x' }] }, prev);
   assert.equal(r.items.length, 1); assert.match(r.warnings[0].text, /上次/);
   const z = fillGaps({ items: [{ symbol: 'ETH', usd: 5, chain: 'Base', src: 'basic' }], warnings: [{ degraded: true, text: 'e，这次只读到主流币' }] }, prev);
-  assert.equal(z.items.length, 1); assert.equal(z.items[0].src, 'zerion');
+  assert.equal(z.items.length, 1); assert.equal(z.items[0].src, 'full');
+});
+
+test('局部读取失败：合约持仓也沿用旧的；同一块多条提醒只补一次', () => {
+  const p = { src: '合约持仓', symbol: 'BTC', notional: 1, pnl: 0 }, prev = { items: [{ symbol: 'USDC', usd: 7, chain: 'Lighter' }], positions: [p, { ...p, src: 'Lighter' }] };
+  const r = fillGaps({ items: [], positions: [], warnings: [{ place: '合约持仓', text: 'a' }, { place: '合约持仓', text: 'b' }, { chain: 'Lighter', text: 'c' }] }, prev);
+  assert.equal(r.positions.length, 2); assert.equal(r.items.length, 1); assert.equal(r.warnings.length, 3);
+});
+
+test('同名不同币不合并；改过名的币合并到新名字', () => {
+  assert.notEqual(assetKey({ symbol: 'LIT', id: 'Lighter' }), assetKey({ symbol: 'LIT' }));
+  assert.equal(assetKey({ symbol: 'TON' }), 'GRAM'); assert.equal(assetKey({ symbol: 'MATIC' }), 'POL');
+});
+
+test('分组：按组合计，按组筛选不影响总额', () => {
+  const s = state(); s.exchanges[0].group = '套利'; const r = summarize(s, { group: '套利' });
+  near(r.total, 1149); near(r.shown, 50); assert.deepEqual(r.byGroup.map(g => [g.name, g.usd]), [['', 1099], ['套利', 50]]);
+});
+
+test('体检：分级线、冷钱包里存进合约平台的钱不算冷存储、手动资产不参与集中度', () => {
+  const s = emptyState(); s.exchanges = [cex('a')]; s.manual = [{ id: 'm' }];
+  s.wallets = [{ id: 'w', kind: 'evm', address: '0x1', label: '冷', cold: true }];
+  const it = (symbol, usd, chain) => ({ symbol, usd, amount: usd, price: 1, chain, verified: true });
+  s.results = { a: { at: 1, items: [it('USDT', 200)] }, w: { at: 1, items: [it('ETH', 700, 'Ethereum'), it('USDC', 100, 'Hyperliquid')] }, manual: { at: 1, items: [it('USD', 9000)] } };
+  const c = checkup(summarize(s));
+  near(c.single.ratio, 0.8); assert.equal(c.single.level, 'risk'); assert.equal(c.single.label, '冷');
+  near(c.cold.ratio, 0.7); assert.equal(c.cold.level, 'ok'); near(c.cold.parts.hot, 0.1); near(c.cold.parts.cex, 0.2);
+  near(c.volatile.ratio, 0.07); assert.equal(c.volatile.level, 'ok');
+  assert.equal(checkup(summarize(emptyState())), null);
 });

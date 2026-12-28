@@ -1,11 +1,13 @@
 // 界面与流程。数据读取见 exchanges.js / chains.js，计算见 portfolio.js，加密见 vault.js。
 import { h, uid, fmtMoney, fmtPrice, fmtAmount, fmtPct, ago, UserError } from './util.js';
 import * as vault from './vault.js';
-import { EXCHANGES, NotReadOnly } from './exchanges.js';
+import { EXCHANGES, NotReadOnly, SELF_CHECK } from './exchanges.js';
 import { detectAddress, KIND_NAME } from './chains.js';
 import { emptyState, refresh, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
 import { Prices } from './prices.js';
 import { lineChart } from './chart.js';
+import { INDEXERS } from './indexers.js';
+import { checkup, LIMITS } from './health.js';
 import { demoState } from './demo.js';
 
 const app = document.getElementById('app');
@@ -15,7 +17,8 @@ let K = null;          // 解锁后的钥匙（不可导出）
 let demo = false;
 let busy = null;       // 刷新进度 { done, all }
 let lastRefresh = 0, lastTouch = Date.now();
-const ui = { type: 'all', range: 30, open: new Set() };
+const ui = { type: 'all', group: null, by: 'account', range: 30, open: new Set() };
+const REPO = 'https://github.com/cq375/asset-board';
 
 // ==================== 基础 ====================
 let toastTimer;
@@ -36,7 +39,7 @@ function save() {
   return saving;
 }
 function lock() {
-  S = null; K = null; demo = false; busy = null; ui.open.clear();
+  S = null; K = null; demo = false; busy = null; ui.open.clear(); ui.group = null; ui.type = 'all'; ui.by = 'account';
   document.querySelector('dialog')?.remove();
   gate();
 }
@@ -119,6 +122,7 @@ function enter() {
 async function doRefresh({ force = false, only } = {}) {
   if (demo) return toast('这是演示数据，不会真的去读取');
   if (busy || !accounts(S).length) return;
+  if (only && !accounts(S).some(a => a.id === only)) { delete S.results[only]; record(S); save(); return render(); }
   const s = S, all = only ? 1 : accounts(s).length;
   busy = { done: 0, all }; lastRefresh = Date.now(); render();
   try { await refresh(s, { force, only, onStep: () => { if (S === s && busy) { busy.done++; render(); } } }); } finally {
@@ -145,7 +149,8 @@ function render() {
   const keep = document.activeElement?.dataset?.k;
   const sum = summarize(S), empty = !sum.accounts.length;
   app.replaceChildren(header(), h('main', {}, demo && h('p', { className: 'banner' }, '这是演示数据，全部是编的。', btn('退出演示', lock, 'link')),
-    empty ? welcome() : [hero(sum), trend(), h('div', { className: 'two' }, where(sum), makeup(sum)), holdings()]));
+    empty ? welcome() : [hero(sum), trend(), h('div', { className: 'two' }, where(sum), makeup(sum)), health(sum), perps(sum), holdings(sum)]),
+    h('footer', {}, '数据只存在这台设备上。', h('a', { href: REPO + '#致谢与来源', target: '_blank', rel: 'noopener noreferrer' }, '开源代码与致谢')));
   if (keep) app.querySelector(`[data-k="${CSS.escape(keep)}"]`)?.focus({ preventScroll: true });
 }
 
@@ -199,14 +204,56 @@ function trend() {
       h('p', { className: 'note' }, '走势包含充值、提现和新添加账户带来的变化，不等于盈亏。')]);
 }
 
+const seg = (label, opts, now, pick, k) => h('div', { className: 'seg', role: 'group', 'aria-label': label }, opts.map(([id, t]) => btn(t, () => { pick(id); render(); }, '', { 'aria-pressed': String(now === id), 'data-k': k + id })));
+const groupName = g => g || '未分组';
+
 function where(sum) {
-  const max = Math.max(...sum.accounts.map(a => a.usd), 1);
-  return h('section', {}, h('h2', {}, '钱放在哪'), h('ul', { className: 'accs' }, sum.accounts.toSorted((a, b) => b.usd - a.usd).map(a =>
-    h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, a.label, a.sub !== a.label && h('small', {}, a.sub)),
-      h('span', { className: 'val' }, a.loaded ? money(a.usd) : a.error ? '没读到' : '等待中', a.loaded && sum.total > 0 && h('small', {}, fmtPct(a.usd / sum.total)))),
-      h('div', { className: 'bar' }, h('i', { style: { width: Math.max(0, a.usd / max * 100) + '%' } })),
-      a.error && h('p', { className: 'warn' }, `⚠ ${a.error}${a.loaded ? `。显示的是${ago(a.at)}的数据` : ''}`),
-      a.warnings.length > 0 && h('details', { className: 'soft' }, h('summary', {}, `${a.warnings.length} 条提醒`), h('ul', {}, a.warnings.map(w => h('li', {}, w.text))))))));
+  const grouped = sum.byGroup.some(g => g.name), byGroup = grouped && ui.by === 'group';
+  const bar = (usd, max) => h('div', { className: 'bar' }, h('i', { style: { width: Math.max(0, usd / max * 100) + '%' } }));
+  const share = usd => sum.total > 0 && h('small', {}, fmtPct(usd / sum.total));
+  let list;
+  if (byGroup) {
+    const max = Math.max(...sum.byGroup.map(g => g.usd), 1);
+    list = sum.byGroup.map(g => h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, groupName(g.name), h('small', {}, `${g.count} 个账户`)), h('span', { className: 'val' }, money(g.usd), share(g.usd))), bar(g.usd, max)));
+  } else {
+    const max = Math.max(...sum.accounts.map(a => a.usd), 1);
+    list = sum.accounts.toSorted((a, b) => b.usd - a.usd).map(a =>
+      h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, a.label, h('small', {}, [a.sub !== a.label && a.sub, a.src?.cold && '冷钱包', a.group].filter(Boolean).join(' · '))),
+        h('span', { className: 'val' }, a.loaded ? money(a.usd) : a.error ? '没读到' : '等待中', a.loaded && share(a.usd))),
+        bar(a.usd, max),
+        a.error && h('p', { className: 'warn' }, `⚠ ${a.error}${a.loaded ? `。显示的是${ago(a.at)}的数据` : ''}`),
+        a.warnings.length > 0 && h('details', { className: 'soft' }, h('summary', {}, `${a.warnings.length} 条提醒`), h('ul', {}, a.warnings.map(w => h('li', {}, w.text))))));
+  }
+  return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '钱放在哪'), grouped && seg('查看方式', [['account', '按账户'], ['group', '按分组']], ui.by, v => { ui.by = v; }, 'by')), h('ul', { className: 'accs' }, list));
+}
+
+// 体检的三项指标来自 0xRabit/dsh-crypto-portfolio，见 health.js
+const LEVEL = { ok: ['✓', '正常'], warn: ['!', '留意'], risk: ['▲', '偏高'] };
+function health(sum) {
+  const c = checkup(sum);
+  if (!c) return null;
+  const pct = x => fmtPct(x), line = v => Math.round(v * 100) + '%';
+  const card = (title, x, text, detail, risky = LEVEL[x.level][1]) => h('li', {}, h('div', { className: 'row' }, h('h3', {}, title), h('span', { className: 'level ' + x.level }, h('i', { 'aria-hidden': 'true' }, LEVEL[x.level][0]), x.level === 'risk' ? risky : LEVEL[x.level][1])),
+    h('p', { className: 'num' }, pct(x.ratio)), h('p', {}, text), h('small', {}, detail));
+  const marked = S.wallets.some(w => w.cold);
+  return h('section', {}, h('h2', {}, '资产体检'), h('ul', { className: 'checks' },
+    card('波动大的币', c.volatile, c.volatile.level === 'ok' ? '行情大跌时，缓冲还算充足。' : '行情大跌时总资产会跟着明显缩水。', `稳定币 ${pct(c.volatile.parts.stable)}，BTC ${pct(c.volatile.parts.btc)}。超过 ${line(LIMITS.volatile[0])} 提醒`),
+    card('最大的一个账户', c.single, c.single.level === 'ok' ? '没有把钱过度集中在一处。' : `“${c.single.label}”一旦出问题，影响会很大。`, `不含手动资产。超过 ${line(LIMITS.single[0])} 提醒`),
+    card('冷钱包', c.cold, marked ? (c.cold.level === 'ok' ? '大部分资产不受交易所和联网钱包影响。' : '大部分资产放在交易所或联网钱包里。') : '还没有标记冷钱包。用硬件钱包的话，去“设置 → 钱包 → 编辑”里标上。', `联网钱包 ${pct(c.cold.parts.hot)}，交易所 ${pct(c.cold.parts.cex)}。低于 ${line(LIMITS.cold[0])} 提醒`, '偏低')),
+    h('p', { className: 'note' }, '这是按固定比例线算出来的提醒，不是投资建议。'));
+}
+
+function perps(sum) {
+  const list = sum.positions;
+  if (!list.length) return null;
+  const add = f => list.reduce((t, p) => t + f(p), 0), long = add(p => (p.side === '多' ? p.notional : 0)), short = add(p => (p.side === '空' ? p.notional : 0)), pnl = add(p => p.pnl);
+  const tone = v => (v > 0 ? 'up' : v < 0 ? 'down' : '');
+  const stat = (t, v, c = '') => h('div', { className: 'delta' }, h('span', {}, t), h('b', { className: c }, v));
+  return h('section', {}, h('h2', {}, '合约持仓'),
+    h('div', { className: 'deltas' }, stat('做多', money(long)), stat('做空', money(short)), stat('多空相抵后', long === short ? money(0) : `${long > short ? '净多' : '净空'} ${money(Math.abs(long - short))}`), stat('未实现盈亏', money(pnl, { sign: true }), tone(pnl))),
+    h('table', { className: 'assets' }, h('thead', {}, h('tr', {}, h('th', {}, '合约'), h('th', {}, '方向'), h('th', { className: 'n' }, '仓位价值'), h('th', { className: 'n' }, '未实现盈亏'), h('th', { className: 'n wide' }, '在哪'))),
+      h('tbody', {}, list.map(p => h('tr', {}, h('td', { className: 'strong' }, p.symbol), h('td', {}, p.side), h('td', { className: 'n' }, money(p.notional)), h('td', { className: 'n ' + tone(p.pnl) }, money(p.pnl, { sign: true })), h('td', { className: 'n wide' }, [p.account, /^(Hyperliquid|Lighter)$/.test(p.src) && p.src].filter(Boolean).join(' · ')))))),
+    h('p', { className: 'note' }, '盈亏已经算进总资产，仓位价值只供参考，不会重复相加。Bitget 的持仓网页读不到。'));
 }
 
 function makeup(sum) {
@@ -219,8 +266,10 @@ function makeup(sum) {
     h('p', { className: 'note' }, 'stETH 这类质押凭证算在 ETH 里，WBTC、cbBTC 算在 BTC 里。'));
 }
 
-function holdings() {
-  const sum = summarize(S, { type: ui.type }), st = S.settings;
+function holdings(all) {
+  const names = all.byGroup.map(g => g.name), grouped = names.some(Boolean);
+  if (!grouped || !names.includes(ui.group)) ui.group = null;
+  const sum = summarize(S, { type: ui.type, group: ui.group }), st = S.settings;
   const types = [['all', '全部'], ['cex', '交易所'], ['chain', '链上'], ['manual', '手动']];
   const small = a => Math.abs(a.usd) < 1;
   const list = st.hideSmall ? sum.assets.filter(a => !small(a)) : sum.assets, hidden = sum.assets.length - list.length;
@@ -236,7 +285,9 @@ function holdings() {
         btn(a.unverified ? '这是垃圾币，不计入总额' : '不计入总额', () => { S.ignored.push(a.key); ui.open.delete(a.key); save(); render(); }, 'link'))))];
   };
   return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '持仓明细'),
-    h('div', { className: 'seg', role: 'group', 'aria-label': '筛选来源' }, types.map(([id, t]) => btn(t, () => { ui.type = id; render(); }, '', { 'aria-pressed': String(ui.type === id), 'data-k': 't' + id }))),
+    grouped && h('select', { className: 'pick', 'aria-label': '筛选分组', 'data-k': 'grp', onchange: e => { ui.group = e.target.value === '*' ? null : e.target.value.slice(1); render(); } },
+      h('option', { value: '*' }, '所有分组'), names.map(n => h('option', { value: '=' + n, selected: ui.group === n }, groupName(n)))),
+    seg('筛选来源', types, ui.type, v => { ui.type = v; }, 't'),
     h('label', { className: 'check' }, h('input', { type: 'checkbox', checked: st.hideSmall, 'data-k': 'small', onchange: e => { st.hideSmall = e.target.checked; save(); render(); } }), '隐藏 1 美元以下')),
     list.length ? h('table', { className: 'assets' }, h('thead', {}, h('tr', {}, h('th', {}, '币种'), h('th', { className: 'n wide' }, '价格'), h('th', { className: 'n' }, '数量'), h('th', { className: 'n' }, '价值'), h('th', { className: 'n wide' }, '占比'))),
       h('tbody', {}, list.map(row))) : h('p', { className: 'empty' }, '这里没有资产。'),
@@ -245,7 +296,7 @@ function holdings() {
 }
 
 // ==================== 设置 ====================
-const TABS = [['exchanges', '交易所'], ['wallets', '钱包'], ['manual', '手动资产'], ['safety', '备份与安全']];
+const TABS = [['exchanges', '交易所'], ['wallets', '钱包'], ['manual', '手动资产'], ['sources', '数据源'], ['safety', '备份与安全']];
 function settings(tab = 'exchanges') {
   if (demo) return toast('演示模式不能改设置，请先退出演示');
   document.querySelector('dialog')?.remove();
@@ -255,14 +306,27 @@ function settings(tab = 'exchanges') {
   dlg.addEventListener('close', () => { dlg.remove(); render(); });
   const go = id => {
     nav.replaceChildren(...TABS.map(([t, name]) => btn(name, () => go(t), '', { 'aria-pressed': String(t === id) })));
-    body.replaceChildren(...[{ exchanges: tabExchanges, wallets: tabWallets, manual: tabManual, safety: tabSafety }[id](() => go(id), dlg)].flat(Infinity).filter(Boolean));
+    body.replaceChildren(...[{ exchanges: tabExchanges, wallets: tabWallets, manual: tabManual, sources: tabSources, safety: tabSafety }[id](() => go(id), dlg)].flat(Infinity).filter(Boolean));
   };
   document.body.append(dlg); go(tab); dlg.showModal();
 }
 const listOf = (rows, none) => (rows.length ? h('ul', { className: 'items' }, rows) : h('p', { className: 'empty' }, none));
-function itemRow(title, sub, name, onDelete) {
-  return h('li', {}, h('span', {}, h('b', {}, title), h('small', {}, sub)), btn('删除', () => { if (confirm(`从看板里删除“${name}”？\n\n不会影响你的真实资产。`)) onDelete(); }, 'danger'));
+function itemRow(title, sub, name, onDelete, edit) {
+  const li = h('li', {}, h('span', {}, h('b', {}, title), h('small', {}, sub)), edit && btn('编辑', () => { li.className = 'editing'; li.replaceChildren(edit()); li.querySelector('input').focus(); }), btn('删除', () => { if (confirm(`从看板里删除“${name}”？\n\n不会影响你的真实资产。`)) onDelete(); }, 'danger'));
+  return li;
 }
+/** 编辑备注、分组；钱包还能标记是不是冷钱包。分组的做法来自 your-quantguy/crypto-portfolio-tracker-oss。 */
+const editor = (x, redraw) => () => {
+  const label = textInput({ maxlength: '20', value: x.label || '' }), group = textInput({ maxlength: '12', value: x.group || '', placeholder: '例如：套利、长期、家里', list: 'groups' });
+  const cold = x.address && h('input', { type: 'checkbox', checked: !!x.cold });
+  const known = [...new Set([...S.exchanges, ...S.wallets].map(a => a.group).filter(Boolean))];
+  return h('div', {}, h('datalist', { id: 'groups' }, known.map(g => h('option', { value: g }))), form([field('备注名', label), field('分组（可不填）', group, '同一个名字的账户会合在一起统计'),
+    cold && h('label', { className: 'check' }, cold, '这是冷钱包（私钥在硬件钱包里，或者从不联网）')], '保存', async () => {
+    x.label = label.value.trim(); x.group = group.value.trim(); if (cold) x.cold = cold.checked;
+    save(); redraw(); toast('已保存');
+  }));
+};
+const tagsOf = x => [x.group && `分组：${x.group}`, x.cold && '冷钱包'].filter(Boolean).map(t => '，' + t).join('');
 const drop = (list, id, redraw) => () => { S[list] = S[list].filter(x => x.id !== id); delete S.results[id]; save(); redraw(); };
 /** 试读一次；成功后连同结果一起保存。 */
 async function tryRead(type, src) {
@@ -275,7 +339,7 @@ function tabExchanges(redraw) {
   const spot = h('div', {});
   const draw = () => {
     const X = EXCHANGES[ex.value], label = textInput({ maxlength: '20', placeholder: X.name }), key = textInput({ required: true }), secret = secretInput(), pass = X.pass ? secretInput() : null;
-    const needConfirm = ex.value === 'binance' || ex.value === 'bitget', ok = h('input', { type: 'checkbox', required: true });
+    const needConfirm = SELF_CHECK.has(ex.value), ok = h('input', { type: 'checkbox', required: true });
     spot.replaceChildren(h('p', { className: 'note' }, X.guide), X.gap ? h('p', { className: 'note' }, X.gap) : '', form([
       field('备注名（可不填）', label), field('API Key', key), field('Secret Key', secret), pass && field('Passphrase', pass, '创建密钥时你自己设的那个，不是登录密码'),
       needConfirm && h('label', { className: 'check' }, ok, '我确认这个密钥只勾了读取权限（这家的权限网页查不到，只能靠你确认）'),
@@ -292,23 +356,23 @@ function tabExchanges(redraw) {
     }));
   };
   ex.addEventListener('change', draw); draw();
-  return [listOf(S.exchanges.map(x => itemRow(x.label || EXCHANGES[x.ex].name, `${EXCHANGES[x.ex].name}，密钥尾号 ${x.key.slice(-4)}`, x.label || EXCHANGES[x.ex].name, drop('exchanges', x.id, redraw))), '还没有添加交易所。'),
+  return [listOf(S.exchanges.map(x => itemRow(x.label || EXCHANGES[x.ex].name, `${EXCHANGES[x.ex].name}，密钥尾号 ${x.key.slice(-4)}${tagsOf(x)}`, x.label || EXCHANGES[x.ex].name, drop('exchanges', x.id, redraw), editor(x, redraw))), '还没有添加交易所。'),
     h('h3', {}, '添加交易所'), field('交易所', ex), spot];
 }
 
 /** 看起来像私钥或助记词就拦下。 */
 function looksSecret(line) {
-  return /^(0x)?[0-9a-fA-F]{64}$/.test(line) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(line) || /^([a-z]{3,8}\s+){11,23}[a-z]{3,8}$/.test(line) || /^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(line);
+  const first = line.split(/\s+/)[0]; // 后面带了备注也要认出来
+  return /^(0x)?[0-9a-fA-F]{64}$/.test(first) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(first) || /^[1-9A-HJ-NP-Za-km-z]{51,52}$/.test(first) || /^suiprivkey1/i.test(first) || /^([a-z]{3,8}\s+){11,23}[a-z]{3,8}$/.test(line);
 }
 function tabWallets(redraw) {
   const box = h('textarea', { rows: '4', required: true, spellcheck: 'false', autocapitalize: 'off', placeholder: '0x1234… 主钱包\n每行一个，地址后面空一格可以写备注' });
-  const zk = secretInput();
   return [
-    listOf(S.wallets.map(x => itemRow(x.label || short(x.address), `${KIND_NAME[x.kind]}，${short(x.address)}`, x.label || short(x.address), drop('wallets', x.id, redraw))), '还没有添加钱包。'),
-    h('h3', {}, '添加钱包'), h('p', { className: 'note' }, '只填公开地址，自动识别 EVM（以太坊、BNB Chain、Base、Arbitrum 等）、Solana、Bitcoin、Tron。EVM 地址会顺带读取 Hyperliquid。'),
+    listOf(S.wallets.map(x => itemRow(x.label || short(x.address), `${KIND_NAME[x.kind]}，${short(x.address)}${tagsOf(x)}`, x.label || short(x.address), drop('wallets', x.id, redraw), editor(x, redraw))), '还没有添加钱包。'),
+    h('h3', {}, '添加钱包'), h('p', { className: 'note' }, '只填公开地址，自动识别 EVM（以太坊、BNB Chain、Base、Arbitrum 等）、Solana、Bitcoin、Tron、TON、狗狗币。EVM 地址会顺带读取 Hyperliquid 和 Lighter。Sui 地址要在前面加 sui: 才能识别，因为它和私钥长得一样。'),
     form([field('钱包地址', box)], '添加', async () => {
       const lines = box.value.split('\n').map(l => l.trim()).filter(Boolean), add = [];
-      if (lines.some(looksSecret) || looksSecret(lines.join(' '))) { box.value = ''; throw new UserError('这看起来像私钥或助记词，已经清空，没有保存。看板只需要公开地址，私钥和助记词不要填进任何网页'); }
+      if (lines.some(looksSecret) || looksSecret(lines.join(' '))) { box.value = ''; throw new UserError('这看起来像私钥或助记词，已经清空，没有保存。看板只需要公开地址，私钥和助记词不要填进任何网页。如果这确实是 Sui 地址，请在前面加上 sui:'); }
       for (const l of lines) {
         const [address, ...rest] = l.split(/\s+/), kind = detectAddress(address);
         if (!kind) throw new UserError(`认不出这个地址：${short(address)}`);
@@ -318,26 +382,36 @@ function tabWallets(redraw) {
       if (!add.length) throw new UserError('这些地址都已经添加过了');
       S.wallets.push(...add); save(); redraw(); toast(`已添加 ${add.length} 个钱包，正在读取`); doRefresh();
     }),
-    h('h3', {}, '读取全部代币和 DeFi（推荐）'),
-    h('p', { className: 'note' }, '不填的话，EVM 链只能认出几十种主流币，看不到质押、借贷、流动性仓位。填一个免费的 Zerion Key 就能补全。去 ', h('a', { href: 'https://dashboard.zerion.io', target: '_blank', rel: 'noopener noreferrer' }, 'dashboard.zerion.io'), ' 注册后创建。填了之后，Zerion 能看到你查询了哪些地址。'),
-    S.settings.zerion ? h('ul', { className: 'items' }, itemRow('Zerion 已启用', `尾号 ${S.settings.zerion.slice(-4)}`, 'Zerion Key', () => { S.settings.zerion = ''; save(); redraw(); })) :
-      form([field('Zerion API Key', zk)], '启用', async () => {
-        const key = zk.value.trim(); if (!/^[\x21-\x7e]+$/.test(key)) throw new UserError('Key 里有不该出现的字符，请重新复制');
-        const { zerion } = await import('./chains.js');
-        await zerion(S.wallets.find(w => w.kind === 'evm' || w.kind === 'solana')?.address || '0x0000000000000000000000000000000000000001', key);
-        S.settings.zerion = key; save(); redraw(); toast('Zerion 已启用，正在重新读取'); doRefresh({ force: true });
-      }),
+    !S.settings.zerion && !S.settings.debank && h('p', { className: 'note' }, 'EVM 链现在只能认出几十种主流币，看不到质押、借贷、流动性仓位。去“数据源”里填一个免费的 Key 就能补全。'),
   ];
+}
+
+const SOURCE_INFO = {
+  zerion: { title: 'Zerion（推荐，有免费额度）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。' },
+  debank: { title: 'DeBank（付费）', url: 'https://cloud.debank.com', text: '覆盖的 EVM 链和协议更多，需要在它那里先买额度。两个都填的话，EVM 优先用 DeBank，失败了自动换 Zerion。' },
+};
+function tabSources(redraw) {
+  return [h('p', { className: 'note' }, '都可以不填。填了之后，对应的服务能看到你查询了哪些地址。为了省额度，同一个钱包半小时内只会重新查一次，手动点“刷新”除外。'),
+    Object.entries(SOURCE_INFO).map(([id, x]) => {
+      const key = secretInput(), name = INDEXERS[id].name;
+      return [h('h3', {}, x.title), h('p', { className: 'note' }, x.text, ' 创建地址：', h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, new URL(x.url).host)),
+        S.settings[id] ? h('ul', { className: 'items' }, itemRow(`${name} 已启用`, `尾号 ${S.settings[id].slice(-4)}`, `${name} Key`, () => { S.settings[id] = ''; save(); redraw(); })) :
+          form([field(`${name} Key`, key)], '测试并启用', async () => {
+            const v = key.value.trim(); if (!/^[\x21-\x7e]+$/.test(v)) throw new UserError('Key 里有不该出现的字符，请重新复制');
+            await INDEXERS[id].read(S.wallets.find(w => INDEXERS[id].kinds.includes(w.kind))?.address || '0x0000000000000000000000000000000000000001', v, []);
+            S.settings[id] = v; save(); redraw(); toast(`${name} 已启用，正在重新读取`); doRefresh({ force: true });
+          })];
+    })];
 }
 
 function tabManual(redraw) {
   const mode = h('select', {}, h('option', { value: 'coin' }, '币（价格自动更新）'), h('option', { value: 'USD' }, '美元金额'), h('option', { value: 'CNY' }, '人民币金额'));
-  const name = textInput({ required: true, maxlength: '20', placeholder: '例如：币安定期理财' }), sym = textInput({ maxlength: '15', placeholder: 'USDT' }), amt = textInput({ inputmode: 'decimal', required: true });
+  const name = textInput({ required: true, maxlength: '20', placeholder: '例如：币安定期理财、Gate 账户' }), sym = textInput({ maxlength: '15', placeholder: 'USDT' }), amt = textInput({ inputmode: 'decimal', required: true });
   const symField = field('币种代号', sym);
   mode.addEventListener('change', () => { symField.hidden = mode.value !== 'coin'; });
   const desc = m => `${fmtAmount(m.amount)} ${m.mode === 'coin' ? m.symbol : m.cur === 'CNY' ? '人民币' : '美元'}`;
   return [listOf(S.manual.map(m => itemRow(m.name, desc(m), m.name, () => { S.manual = S.manual.filter(x => x.id !== m.id); save(); redraw(); doRefresh({ only: 'manual' }); })), '还没有手动资产。'),
-    h('h3', {}, '添加手动资产'), h('p', { className: 'note' }, '用来补上自动读不到的钱，比如定期理财、别人欠你的、银行卡余额。欠款可以填负数。'),
+    h('h3', {}, '添加手动资产'), h('p', { className: 'note' }, '用来补上自动读不到的钱，比如币安定期理财、Gate 账户、银行卡余额。欠款可以填负数。'),
     form([field('名称', name), field('类型', mode), symField, field('数量', amt)], '添加', async () => {
       const n = Number(amt.value.replace(/[,，\s]/g, '')), coin = mode.value === 'coin', symbol = sym.value.trim().toUpperCase();
       if (!Number.isFinite(n) || n === 0) throw new UserError('数量要填数字');

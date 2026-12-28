@@ -1,7 +1,8 @@
 // 交易所读取。只调用“查询余额”类接口，代码里没有任何下单、划转、提币功能。
-// 每个读取函数返回 { items, warnings }。
+// 每个读取函数返回 { items, warnings, positions }。positions 是合约持仓，只用来展示，不计入总额。
 import { request, num, UserError } from './util.js';
 import { hmacHex, hmacB64, canonical } from './sign.js';
+import { position } from './perpdex.js';
 
 export const EXCHANGES = {
   binance: {
@@ -15,14 +16,21 @@ export const EXCHANGES = {
   },
   bybit: {
     name: 'Bybit', pass: false, read: readBybit,
-    guide: 'Bybit → API → 创建新密钥 → 系统生成 → 选“只读”，把资产、钱包、理财相关的读取项都勾上。不绑定 IP 的密钥有有效期，到期要重建。',
+    guide: 'Bybit → API → 创建新密钥 → 系统生成 → 选“只读”，把资产、钱包、理财、合约持仓相关的读取项都勾上。不绑定 IP 的密钥有有效期，到期要重建。',
   },
   bitget: {
     name: 'Bitget', pass: true, read: readBitget,
     guide: 'Bitget → API 管理 → 创建 API → 权限选“只读”，自己设一个 Passphrase（API 口令）并记下来。',
-    gap: 'Bitget 网页只能读到现货和合约；理财、跟单、机器人里的钱请在“手动资产”里补上。',
+    gap: 'Bitget 网页只能读到现货和合约；理财、跟单、机器人里的钱请在“手动资产”里补上。也看不到合约持仓明细。',
+  },
+  aster: {
+    name: 'Aster', pass: false, read: readAster,
+    guide: 'Aster → API 管理 → 创建 API → 权限只选“读取”。钱包私钥、助记词都不需要。',
+    gap: '添加后，Zerion 和 DeBank 里读到的 Aster 仓位会自动跳过，避免算两遍。',
   },
 };
+/** 权限网页查不到、只能让用户自己确认的交易所。 */
+export const SELF_CHECK = new Set(['binance', 'bitget', 'aster']);
 
 // ---------- 对时：电脑时间不准会导致签名被拒，所以以交易所时间为准 ----------
 const TIME = {
@@ -30,6 +38,7 @@ const TIME = {
   okx: ['https://www.okx.com/api/v5/public/time', j => j.data[0].ts],
   bybit: ['https://api.bybit.com/v5/market/time', j => j.time],
   bitget: ['https://api.bitget.com/api/v2/public/time', j => j.data.serverTime],
+  aster: ['https://fapi.asterdex.com/fapi/v1/time', j => j.serverTime],
 };
 const offsets = {};
 async function now(ex) {
@@ -82,8 +91,16 @@ export function unwrapEarn(asset, book) {
   return asset.startsWith('LD') && asset.length > 3 && !book.has(asset) ? [asset.slice(2), '活期理财'] : [asset, '现货'];
 }
 
+const usdtPerps = (src, list) => (list || []).filter(p => num(p.positionAmt)).map(p =>
+  position(src, p.symbol, num(p.positionAmt), num(p.notional) || num(p.positionAmt) * num(p.entryPrice), p.unrealizedProfit ?? p.unRealizedProfit));
+/** 币本位合约的价值和盈亏以币计价，要乘上币价。 */
+const coinPerps = (src, list, prices) => Promise.all((list || []).filter(p => num(p.positionAmt)).map(async p => {
+  const px = await prices.of(p.symbol.split('USD')[0]) ?? 0;
+  return position(src, p.symbol, num(p.positionAmt), num(p.notionalValue) * px, num(p.unrealizedProfit ?? p.unRealizedProfit) * px);
+}));
+
 export async function readBinance(acc, prices) {
-  const warnings = [];
+  const warnings = [], positions = [];
   const spot = await socket('wss://ws-api.binance.com:443/ws-api/v3', {
     open: async send => {
       const params = { apiKey: acc.key, omitZeroBalances: true, recvWindow: 10000, timestamp: await now('binance') };
@@ -118,16 +135,42 @@ export async function readBinance(acc, prices) {
       const n = num(b.totalWalletBalance) + num(b.umUnrealizedPNL) + num(b.cmUnrealizedPNL);
       if (n) items.push(item(b.asset, n, '统一账户', await prices.of(b.asset)));
     }
+    const risk = kind => optional(warnings, '合约持仓', () => signed(`https://papi.binance.com/papi/v1/${kind}/positionRisk`));
+    const [um, cm] = await Promise.all([risk('um'), risk('cm')]);
+    positions.push(...usdtPerps('合约持仓', um), ...await coinPerps('合约持仓', cm, prices));
   } else {
     const futures = async (label, url) => {
-      for (const a of await optional(warnings, label, async () => (await signed(url)).assets)) {
+      const [r] = await optional(warnings, label, async () => [await signed(url)]);
+      for (const a of r?.assets || []) {
         const n = num(a.walletBalance) + num(a.unrealizedProfit);
         if (n) items.push(item(a.asset, n, label, await prices.of(a.asset)));
       }
+      positions.push(...(label === 'U本位合约' ? usdtPerps(label, r?.positions) : await coinPerps(label, r?.positions, prices)));
     };
     await Promise.all([futures('U本位合约', 'https://fapi.binance.com/fapi/v3/account'), futures('币本位合约', 'https://dapi.binance.com/dapi/v1/account')]);
   }
-  return { items, warnings };
+  return { items, warnings, positions };
+}
+
+// ==================== Aster（接口和币安同一套写法） ====================
+export async function readAster(acc, prices) {
+  const signed = async url => {
+    const qs = canonical({ recvWindow: 10000, timestamp: await now('aster') });
+    const r = await request(`${url}?${qs}&signature=${await hmacHex(acc.secret, qs)}`, { headers: { 'X-MBX-APIKEY': acc.key } });
+    if (!r.ok) throw r.json?.code ? binanceError(r.json.code, r.json.msg) : new UserError(`Aster 返回异常（${r.status}）`);
+    return r.json;
+  };
+  const warnings = [], items = [];
+  const [fut, spot] = await Promise.all([
+    signed('https://fapi.asterdex.com/fapi/v4/account'),
+    optional(warnings, '现货', async () => (await signed('https://sapi.asterdex.com/api/v1/account')).balances || []),
+  ]);
+  for (const a of fut.assets || []) {
+    const n = num(a.walletBalance) + num(a.unrealizedProfit);
+    if (n) items.push(item(a.asset, n, '合约账户', await prices.of(a.asset, 'aster')));
+  }
+  for (const b of spot) { const n = num(b.free) + num(b.locked); if (n) items.push(item(b.asset, n, '现货', await prices.of(b.asset, 'aster'))); }
+  return { items, warnings, positions: usdtPerps('合约账户', fut.positions) };
 }
 
 // ==================== 欧易 ====================
@@ -149,15 +192,16 @@ export async function readOkx(acc, prices) {
   const extra = String(cfg?.perm || '').split(',').filter(p => p && p !== 'read_only');
   if (extra.length) throw new NotReadOnly(extra.includes('withdraw') ? '提币' : '交易');
 
-  const [trading, funding, savings, staking, valuation] = await Promise.all([
+  const [trading, funding, savings, staking, valuation, perps] = await Promise.all([
     get('/api/v5/account/balance'),
     get('/api/v5/asset/balances'),
     optional(warnings, '活期理财', () => get('/api/v5/finance/savings/balance')),
     optional(warnings, '链上赚币', () => get('/api/v5/finance/staking-defi/orders-active')),
     optional(warnings, '其他理财（折算）', () => get('/api/v5/asset/asset-valuation?ccy=USDT')),
+    optional(warnings, '合约持仓', () => get('/api/v5/account/positions')),
   ]);
   // 官方总值读到了的话，理财明细的缺口会由下面的“核对”补齐，不能再沿用旧明细，否则会算两遍。
-  if (valuation.length) for (const w of warnings) delete w.place;
+  if (valuation.length) for (const w of warnings) if (w.place !== '合约持仓') delete w.place;
   const items = [];
   for (const d of trading[0]?.details || []) {
     const n = num(d.eq), usd = num(d.eqUsd);
@@ -170,7 +214,11 @@ export async function readOkx(acc, prices) {
   // 用官方给的理财总值核对：明细里缺的部分（定期、双币等）补成一行。
   const gap = num(valuation[0]?.details?.earn) - earn.reduce((s, x) => s + (x.usd || 0), 0);
   if (gap > 5 && gap > 0.02 * num(valuation[0].details.earn)) earn.push(item('USDT', gap, '其他理财（折算）', 1));
-  return { items: items.concat(earn), warnings };
+  const positions = await Promise.all(perps.filter(p => num(p.pos) && p.instType !== 'MARGIN').map(async p => {
+    const size = p.posSide === 'short' ? -Math.abs(num(p.pos)) : num(p.pos);
+    return position('合约持仓', p.instId, size, p.notionalUsd, num(p.upl) * (await prices.of(p.ccy || 'USDT', 'okx') ?? 1));
+  }));
+  return { items: items.concat(earn), warnings, positions };
 }
 
 // ==================== Bybit ====================
@@ -190,11 +238,11 @@ export async function readBybit(acc, prices) {
   if (info.readOnly !== 1) throw new NotReadOnly('交易');
   if (num(info.deadlineDay) > 0 && num(info.deadlineDay) <= 14) warnings.push({ text: `密钥还有 ${info.deadlineDay} 天到期，记得重建` });
 
-  const earnOf = cat => optional(warnings, cat === 'OnChain' ? '链上赚币' : '活期理财', async () => (await get('/v5/earn/position', 'category=' + cat)).list || []);
-  const [wallet, fund, flex, onchain] = await Promise.all([
+  const [wallet, fund, overview, ...perps] = await Promise.all([
     get('/v5/account/wallet-balance', 'accountType=UNIFIED'),
     optional(warnings, '资金账户', async () => (await get('/v5/asset/transfer/query-account-coins-balance', 'accountType=FUND')).balance || []),
-    earnOf('FlexibleSaving'), earnOf('OnChain'),
+    get('/v5/asset/asset-overview').then(r => r.list || [], () => null),
+    ...['USDT', 'USDC'].map(c => optional(warnings, '合约持仓', async () => (await get('/v5/position/list', `category=linear&settleCoin=${c}&limit=200`)).list || [])),
   ]);
   const items = [];
   for (const c of wallet.list?.[0]?.coin || []) {
@@ -202,9 +250,40 @@ export async function readBybit(acc, prices) {
     if (n) items.push(item(c.coin, n, '统一账户', usd ? usd / n : await prices.of(c.coin, 'bybit')));
   }
   for (const b of fund) if (num(b.walletBalance)) items.push(item(b.coin, num(b.walletBalance), '资金账户', await prices.of(b.coin, 'bybit')));
-  for (const [list, place] of [[flex, '活期理财'], [onchain, '链上赚币']])
-    for (const p of list) if (num(p.amount)) items.push(item(p.coin, num(p.amount), place, await prices.of(p.coin, 'bybit')));
-  return { items, warnings };
+  items.push(...(overview ? await bybitOverview(overview, prices) : await bybitEarn(get, warnings, prices)));
+  const positions = perps.flat().filter(p => num(p.size)).map(p => position('合约持仓', p.symbol, p.side === 'Sell' ? -num(p.size) : num(p.size), p.positionValue, p.unrealisedPnl));
+  return { items, warnings, positions };
+}
+
+const BYBIT_PLACE = { Earn: '理财', TradingBot: '交易机器人', CopyTrading: '跟单', CryptoLoans: '借贷', CryptoLoans_legacy: '借贷（旧）', PayLater: '先买后付', Launchpool: 'Launchpool', TradFi: 'TradFi', MarginStakedSOL: '杠杆质押 SOL', Alpha: 'Alpha' };
+/** 总览接口一次给出理财、机器人、跟单等所有账户。统一账户和资金账户已经实时读过，跳过。 */
+async function bybitOverview(list, prices) {
+  const items = [];
+  for (const a of list) {
+    if (a.accountType === 'UnifiedTradingAccount' || a.accountType === 'FundingAccount') continue;
+    const place = BYBIT_PLACE[a.accountType] || a.accountType, usd = a.valuationCurrency === 'USD';
+    for (const part of a.categories?.length ? a.categories : [a]) {
+      const coins = (part.coinDetail || []).filter(c => num(c.equity)), total = num(part.equity ?? part.totalEquity);
+      // 有的产品只给美元估值，不给币的数量
+      if (usd && total && (!coins.length || coins.some(c => c.extMap?.equityUnit === 'USD'))) items.push(item('USD', total, place, 1));
+      else for (const c of coins) items.push(item(c.coin, num(c.equity), place, await prices.of(c.coin, 'bybit')));
+    }
+  }
+  return items;
+}
+/** 总览接口用不了时（部分地区的账户），逐个查理财产品。字段以 Bybit 官方文档为准。 */
+async function bybitEarn(get, warnings, prices) {
+  warnings.push({ text: '总览接口不可用：机器人、跟单里的钱没有计入' });
+  const calls = [['活期理财', '/v5/earn/position', 'category=FlexibleSaving'], ['链上赚币', '/v5/earn/position', 'category=OnChain'], ['定期理财', '/v5/earn/fixed-term/position', ''],
+    ...Object.entries({ 双币投资: 'DualAssets', 智能杠杆: 'SmartLeverage', 折价买入: 'DiscountBuy', 双赢: 'DoubleWin' }).map(([name, c]) => [name, '/v5/earn/advance/position', 'category=' + c])];
+  const items = [];
+  await Promise.all(calls.map(async ([place, path, qs]) => {
+    for (const p of await optional(warnings, place, async () => (await get(path, qs)).list || [])) {
+      const coin = p.investCoin || p.coin;
+      if (num(p.amount) && p.status !== 'Settled') items.push(item(coin, num(p.amount), place, await prices.of(coin, 'bybit')));
+    }
+  }));
+  return items;
 }
 
 // ==================== Bitget（普通接口不许网页访问，走官方长连接） ====================

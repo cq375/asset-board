@@ -1,8 +1,11 @@
 // 行情：交易所的币用交易所自己的现货价，链上的币用 DefiLlama 按合约地址查价。
 import { getJson, num, chunk, pool } from './util.js';
 
-const STABLE = new Set(['USDT', 'USDC', 'USD', 'FDUSD', 'USD1', 'DAI', 'USDE', 'USDS', 'TUSD', 'PYUSD', 'USDH', 'BUSD', 'USDG', 'RLUSD', 'BFUSD', 'RWUSD', 'USDT0']);
+const STABLE = new Set(['USDT', 'USDC', 'USD', 'FDUSD', 'USD1', 'DAI', 'USDE', 'USDS', 'TUSD', 'PYUSD', 'USDH', 'BUSD', 'USDG', 'RLUSD', 'BFUSD', 'RWUSD', 'USDT0', 'USDF']);
 export const isStable = s => STABLE.has(s.toUpperCase()) || s.toUpperCase() === 'SUSDE';
+
+/** 改过名的币：旧名 → 新名。 */
+export const RENAMED = { TON: 'GRAM', MATIC: 'POL' };
 
 /** 把一批 [交易对, 价格] 变成 币 → 美元价。优先 USDT 报价，其次 USDC、FDUSD。 */
 export function bookFromPairs(pairs, sep = '') {
@@ -20,12 +23,14 @@ export function bookFromPairs(pairs, sep = '') {
 
 const TICKERS = {
   binance: async () => {
-    const path = '/api/v3/ticker/price';
+    // 必须只要“正在交易”的：币安会一直返回已下架交易对的最后价格，例如改名前的 TONUSDT。
+    const path = '/api/v3/ticker/price?symbolStatus=TRADING';
     const list = await getJson('https://api.binance.com' + path).catch(() => getJson('https://data-api.binance.vision' + path));
     return bookFromPairs(list.map(x => [x.symbol, x.price]));
   },
   okx: async () => bookFromPairs((await getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT')).data.map(x => [x.instId, x.last]), '-'),
   bybit: async () => bookFromPairs((await getJson('https://api.bybit.com/v5/market/tickers?category=spot')).result.list.map(x => [x.symbol, x.lastPrice])),
+  aster: async () => bookFromPairs((await getJson('https://sapi.asterdex.com/api/v1/ticker/price')).filter(x => Date.now() - x.time < 86400e3).map(x => [x.symbol, x.price])),
   bitget: async () => bookFromPairs((await getJson('https://api.bitget.com/api/v2/spot/market/tickers')).data.map(x => [x.symbol, x.lastPr])),
 };
 
@@ -38,7 +43,7 @@ export class Prices {
   }
   /** 某交易所里某个币的美元价；自己家没有就看币安；都没有返回 null。 */
   async of(symbol, ex = 'binance') {
-    const s = symbol.toUpperCase();
+    const raw = symbol.toUpperCase(), s = RENAMED[raw] || raw;
     if (s === 'USDT' || s === 'USD') return 1;
     const own = (await this.book(ex)).get(s);
     if (own) return own;
@@ -47,20 +52,29 @@ export class Prices {
   }
 }
 
+// 备用行情源的思路来自 0xRabit/dsh-crypto-portfolio（MIT）：主源挂了自动换下一个。
+const CG = 'https://api.coingecko.com/api/v3/simple/price?precision=full&';
+
 /** DefiLlama 批量查价。ids 形如 "ethereum:0x..."、"solana:mint"、"coingecko:bitcoin"。 */
 export async function llama(ids) {
   const out = {};
   await pool(chunk([...new Set(ids)], 60), 3, async part => {
-    const r = await getJson('https://coins.llama.fi/prices/current/' + part.map(encodeURIComponent).join(','));
-    for (const [id, c] of Object.entries(r.coins || {})) if (c.price > 0 && (c.confidence ?? 1) >= 0.5) out[id.toLowerCase()] = c;
+    let coins;
+    try { coins = (await getJson('https://coins.llama.fi/prices/current/' + part.map(encodeURIComponent).join(','))).coins; } catch (e) {
+      // 只有主流币时才能换 CoinGecko；含合约地址的宁可报错沿用旧数据，也不能悄悄少算。
+      if (!part.every(id => id.startsWith('coingecko:'))) throw e;
+      const names = part.map(id => id.slice(10));
+      coins = Object.fromEntries(Object.entries(await getJson(`${CG}vs_currencies=usd&ids=${names.join(',')}`)).map(([n, v]) => ['coingecko:' + n, { price: v.usd }]));
+    }
+    for (const [id, c] of Object.entries(coins || {})) if (c.price > 0 && (c.confidence ?? 1) >= 0.5) out[id.toLowerCase()] = c;
   });
   return id => out[id.toLowerCase()] || null;
 }
 
 /** 美元兑人民币（每天更新一次的公开汇率）。 */
 export async function usdCny() {
-  const r = await getJson('https://open.er-api.com/v6/latest/USD');
-  const v = num(r.rates?.CNY);
+  const v = await getJson('https://open.er-api.com/v6/latest/USD').then(r => num(r.rates?.CNY))
+    .catch(async () => { const b = (await getJson(`${CG}ids=bitcoin&vs_currencies=usd,cny`)).bitcoin; return num(b.cny) / num(b.usd); });
   if (!(v > 4 && v < 12)) throw new Error('汇率异常');
   return v;
 }

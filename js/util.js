@@ -54,6 +54,9 @@ export function fromUnits(raw, decimals) {
   return Number(v / base) + Number(v % base) / Number(base);
 }
 
+/** 一行资产。price 为 null 表示查不到价格。 */
+export const mk = (symbol, amount, price, rest) => ({ symbol, amount, price, usd: price === null ? null : amount * price, verified: true, ...rest });
+
 // ---------- 显示格式 ----------
 export function fmtMoney(usd, cur, { compact = false, sign = false } = {}) {
   const v = usd * cur.rate, a = Math.abs(v);
