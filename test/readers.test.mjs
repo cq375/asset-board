@@ -1,7 +1,8 @@
 // 用模拟返回检查各家读取逻辑（字段来自官方文档）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readBinance, readOkx, readBybit, readBitget, readAster } from '../js/exchanges.js';
+import { readBinance, readOkx, readBybit, readBitget, readAster, readGate } from '../js/exchanges.js';
+import { relay } from '../js/relay.js';
 import { readWallet } from '../js/chains.js';
 import { hyperliquid, lighter } from '../js/perpdex.js';
 import { INDEXERS, isLocal } from '../js/indexers.js';
@@ -172,4 +173,54 @@ test('Blockscout 补充代币：两家价格对得上才算，存款凭证和已
   reset({ ...api, 'eth.blockscout.com': { __status: 403 } }); const bad = await readWallet({ kind: 'evm', address: A });
   assert.equal(bad.items.length, 0); const filled = fillGaps(bad, r); assert.equal(total(filled), 6); assert.match(filled.warnings[0].text, /Ethereum.*上次/);
   assert.equal(isLocal, true);
+});
+
+// ---------- 经自己的服务器转发 ----------
+/** 模拟转发服务：拆开信封，按原网址找模拟返回，再包回去。 */
+const viaServer = async (r, fn) => {
+  reset({}); relay.available = true; relay.key = 'pass'; relay.ip = '203.0.113.9';
+  routes = { '/relay': b => { seen.push({ url: b.url, method: b.method, headers: b.headers }); const all = { ...TICK, 'gateio.ws/api/v4/spot/tickers': [{ currency_pair: 'BTC_USDT', last: '50000' }, { currency_pair: 'GT_USDT', last: '10' }], ...r };
+    const k = Object.keys(all).filter(x => b.url.includes(x)).sort((x, y) => y.length - x.length)[0], v = k ? all[k] : { __status: 404, label: 'NOT_FOUND' }; return { status: v.__status || 200, body: JSON.stringify(v) }; } };
+  try { return await fn(); } finally { relay.available = false; relay.key = relay.ip = ''; }
+};
+const bn = o => ({ apiRestrictions: { enableReading: true, enableFutures: false }, 'api.binance.com/api/v3/account': { balances: [{ asset: 'BTC', free: '0.1', locked: '0' }, { asset: 'LDUSDT', free: '500', locked: '0' }] }, 'papi.': { __status: 401, code: -2015 },
+  'fapi.': { assets: [{ asset: 'USDT', walletBalance: '1000', unrealizedProfit: '0' }] }, 'dapi.': { assets: [] }, 'get-funding-asset': [{ asset: 'USDT', free: '100', locked: '0', freeze: '20', withdrawing: '0' }],
+  'locked/position': { rows: [{ asset: 'ETH', amount: '1' }], total: 1 }, 'margin/account': { userAssets: [{ asset: 'BTC', netAsset: '0.02' }, { asset: 'USDT', netAsset: '-300' }] }, 'margin/isolated': { __status: 400, code: -11001, msg: 'Isolated margin account does not exist' },
+  'wallet/balance': [{ walletName: 'Spot', balance: '5000' }, { walletName: 'Funding', balance: '120' }, { walletName: 'Cross Margin', balance: '700' }, { walletName: 'USDⓈ-M Futures', balance: '1000' }, { walletName: 'Earn', balance: '2800' }, { walletName: 'Trading Bots', balance: '80' }], ...o });
+test('服务器转发 · 币安：资金、定期、杠杆、机器人都算上，总额对得上官方', () => viaServer(bn(), async () => {
+  const r = await readBinance(acc, new Prices()), at = p => Math.round(r.items.filter(i => i.place === p).reduce((s, i) => s + i.usd, 0));
+  assert.deepEqual([at('现货'), at('活期理财'), at('资金账户'), at('定期理财'), at('全仓杠杆'), at('其他账户（折算）')], [5000, 500, 120, 2000, 700, 300 + 80]);
+  assert.equal(total(r), 5000 + 120 + 700 + 1000 + 2800 + 80); assert.deepEqual(r.warnings, []); noLeak();
+  assert.ok(seen.some(x => x.method === 'POST' && x.url.includes('get-funding-asset')));
+}));
+test('服务器转发 · 币安：带权限的密钥直接拒绝；IP 没加白名单会说出该填哪个', async () => {
+  await viaServer(bn({ apiRestrictions: { enableWithdrawals: true } }), () => assert.rejects(readBinance(acc, new Prices()), /提币/));
+  await viaServer(bn({ apiRestrictions: { __status: 401, code: -2015 } }), () => assert.rejects(readBinance(acc, new Prices()), /203\.0\.113\.9/));
+});
+test('服务器转发 · 币安：统一账户已含全仓杠杆，不再算一遍；某块没读到会沿用旧的', async () => {
+  await viaServer(bn({ 'papi.': [{ asset: 'USDT', totalWalletBalance: '900', umUnrealizedPNL: '0', cmUnrealizedPNL: '0' }], positionRisk: [] }), async () => { const r = await readBinance(acc, new Prices()); assert.ok(!r.items.some(i => i.place === '全仓杠杆')); });
+  const old = await viaServer(bn(), () => readBinance(acc, new Prices()));
+  const bad = await viaServer(bn({ 'get-funding-asset': { __status: 500 } }), () => readBinance(acc, new Prices()));
+  assert.equal(total(fillGaps(bad, old)), total(old));
+});
+const gt = o => ({ main_keys: [{ key: 'KEY', perms: [{ name: 'wallet', read_only: true }] }], 'unified/accounts': { __status: 400, label: 'USER_NOT_FOUND' }, 'spot/accounts': [{ currency: 'GT', available: '5', locked: '5' }], 'futures/usdt/accounts': { currency: 'USDT', total: '1000', unrealised_pnl: '-50' }, 'futures/btc/accounts': { __status: 400, label: 'USER_NOT_FOUND' },
+  'uni/lends': [{ currency: 'USDT', amount: '200', current_amount: '200' }], total_balance: { total: { amount: '1290' }, details: { spot: { amount: '100' }, futures: { amount: '950' }, finance: { amount: '230' }, quant: { amount: '10' } } },
+  'usdt/positions': [{ contract: 'BTC_USDT', size: -3, value: '1500', unrealised_pnl: '-50' }], 'btc/positions': { __status: 400, label: 'USER_NOT_FOUND' }, ...o });
+test('服务器转发 · Gate：现货、合约、理财、量化相加；带写权限就拒绝', async () => {
+  await viaServer(gt(), async () => { const r = await readGate(acc, new Prices()); assert.equal(total(r), 100 + 950 + 200 + 30 + 10); assert.deepEqual(r.warnings, []); assert.deepEqual(r.positions.map(p => [p.side, p.notional]), [['空', 1500]]); noLeak(); });
+  await viaServer(gt({ main_keys: [{ key: 'KEY', perms: [{ name: 'spot', read_only: false }] }] }), () => assert.rejects(readGate(acc, new Prices()), /交易或提币/));
+  await assert.rejects(readGate(acc, new Prices()), /自己服务器/);
+});
+test('服务器转发 · Gate：统一账户不和现货、余币宝重复；总额差太多会提醒', () => viaServer(gt({ 'unified/accounts': { mode: 'multi_currency', unified_account_total_equity: '5600', balances: { BTC: { equity: '0.1', iso_balance: '0' }, USDT: { equity: '600', iso_balance: '0', funding: '200' } } } }), async () => {
+  const r = await readGate(acc, new Prices()); assert.equal(total(r), 5600 + 10); assert.match(r.warnings[0].text, /官方|总额/);
+}));
+const ok = data => ({ code: '00000', data });
+const bg = o => ({ 'v3/account/info': ok({ permType: 'read_only' }), 'spot/account/assets': ok([{ coin: 'BTC', available: '0.1', frozen: '0', locked: '0' }]), 'mix/account/accounts': ok([]), 'accounts?productType=USDT': ok([{ marginCoin: 'USDT', accountEquity: '300' }]),
+  'all-position': ok([]), 'all-position?productType=USDT': ok([{ symbol: 'ETHUSDT', holdSide: 'short', total: '2', markPrice: '2000', unrealizedPL: '5', marginCoin: 'USDT' }]), 'earn/account/assets': ok([{ coin: 'USDT', amount: '50' }]),
+  'all-account-balance': ok([{ accountType: 'spot', usdtBalance: '5000' }, { accountType: 'futures', usdtBalance: '300' }, { accountType: 'earn', usdtBalance: '50' }, { accountType: 'funding', usdtBalance: '40' }, { accountType: 'bots', usdtBalance: '60' }]), ...o });
+test('服务器转发 · Bitget：理财、资金账户、机器人、合约持仓都有；统一账户换新接口', async () => {
+  await viaServer(bg(), async () => { const r = await readBitget(acc, new Prices()); assert.equal(total(r), 5450); assert.deepEqual(r.warnings, []); assert.deepEqual(r.positions.map(p => [p.side, p.notional, p.pnl]), [['空', 4000, 5]]); noLeak(); });
+  await viaServer(bg({ 'spot/account/assets': { __status: 400, code: '40085' }, 'v3/account/assets': ok({ assets: [{ coin: 'BTC', equity: '0.1', usdValue: '5000' }] }), 'funding-assets': ok([{ coin: 'USDT', balance: '40' }]), 'current-position': ok({ list: [] }) }), async () => assert.equal(total(await readBitget(acc, new Prices())), 5000 + 40 + 50 + 60));
+  await viaServer(bg({ 'v3/account/info': { __status: 400, code: '40018' } }), () => assert.rejects(readBitget(acc, new Prices()), /203\.0\.113\.9/));
+  await viaServer(bg({ 'v3/account/info': ok({ permType: 'read_and_write' }) }), () => assert.rejects(readBitget(acc, new Prices()), /交易/));
 });

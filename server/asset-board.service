@@ -1,0 +1,26 @@
+[Unit]
+Description=Asset board relay (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /opt/asset-board/relay.py
+EnvironmentFile=/etc/asset-board.env
+DynamicUser=yes
+Restart=on-failure
+RestartSec=5
+MemoryMax=200M
+CPUQuota=50%
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target

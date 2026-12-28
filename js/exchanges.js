@@ -1,13 +1,14 @@
 // 交易所读取。只调用“查询余额”类接口，代码里没有任何下单、划转、提币功能。
 // 每个读取函数返回 { items, warnings, positions }。positions 是合约持仓，只用来展示，不计入总额。
 import { request, num, UserError } from './util.js';
-import { hmacHex, hmacB64, canonical } from './sign.js';
+import { hmacHex, hmacHex512, sha512Hex, hmacB64, canonical } from './sign.js';
+import { relay, relayReady } from './relay.js';
 import { position } from './perpdex.js';
 
 export const EXCHANGES = {
   binance: {
     name: '币安 Binance', pass: false, read: readBinance,
-    guide: '币安 → API 管理 → 创建 API → 选“系统生成”。权限只勾“允许读取”，其他一个都不要勾。IP 限制选“不限制”。',
+    guide: '币安 → API 管理 → 创建 API → 选“系统生成”。权限只勾“允许读取”，其他一个都不要勾。', noIp: 'IP 限制选“不限制”。',
     gap: '币安不允许网页读取：资金账户、定期理财、杠杆账户。这几处有钱的话，请在“手动资产”里补上。',
   },
   okx: {
@@ -16,21 +17,26 @@ export const EXCHANGES = {
   },
   bybit: {
     name: 'Bybit', pass: false, read: readBybit,
-    guide: 'Bybit → API → 创建新密钥 → 系统生成 → 选“只读”，把资产、钱包、理财、合约持仓相关的读取项都勾上。不绑定 IP 的密钥有有效期，到期要重建。',
+    guide: 'Bybit → API → 创建新密钥 → 系统生成 → 选“只读”，把资产、钱包、理财、合约持仓相关的读取项都勾上。', noIp: '不绑定 IP 的密钥有有效期，到期要重建。',
   },
   bitget: {
     name: 'Bitget', pass: true, read: readBitget,
     guide: 'Bitget → API 管理 → 创建 API → 权限选“只读”，自己设一个 Passphrase（API 口令）并记下来。',
     gap: 'Bitget 网页只能读到现货和合约；理财、跟单、机器人里的钱请在“手动资产”里补上。也看不到合约持仓明细。',
   },
+  gate: {
+    name: 'Gate', pass: false, read: readGate, relayOnly: true,
+    guide: 'Gate → API 管理 → 创建 API Key。现货、合约、钱包、统一账户、理财、账户这几项都勾上，每一项都选“只读”，提现不要勾。',
+  },
   aster: {
     name: 'Aster', pass: false, read: readAster,
     guide: 'Aster → API 管理 → 创建 API → 权限只选“读取”。钱包私钥、助记词都不需要。',
-    gap: '添加后，Zerion 和 DeBank 里读到的 Aster 仓位会自动跳过，避免算两遍。',
+    gap: '添加后，Zerion 和 DeBank 里读到的 Aster 仓位会自动跳过，避免算两遍。', always: true,
   },
 };
-/** 权限网页查不到、只能让用户自己确认的交易所。 */
-export const SELF_CHECK = new Set(['binance', 'bitget', 'aster']);
+/** 权限查不到或查不全、要让用户自己确认的交易所。币安经服务器转发时可以自动检查。 */
+export const selfCheck = ex => ['bitget', 'gate', 'aster'].includes(ex) || (ex === 'binance' && !relay.on);
+const ipBlocked = () => relay.on ? `这个密钥的 IP 白名单里没有服务器的 IP${relay.ip ? ' ' + relay.ip : ''}` : '这个密钥绑定了 IP 白名单，这里用不了';
 
 // ---------- 对时：电脑时间不准会导致签名被拒，所以以交易所时间为准 ----------
 const TIME = {
@@ -38,6 +44,7 @@ const TIME = {
   okx: ['https://www.okx.com/api/v5/public/time', j => j.data[0].ts],
   bybit: ['https://api.bybit.com/v5/market/time', j => j.time],
   bitget: ['https://api.bitget.com/api/v2/public/time', j => j.data.serverTime],
+  gate: ['https://api.gateio.ws/api/v4/spot/time', j => j.server_time],
   aster: ['https://fapi.asterdex.com/fapi/v1/time', j => j.serverTime],
 };
 const offsets = {};
@@ -51,12 +58,24 @@ async function now(ex) {
   return Date.now() + offsets[ex];
 }
 
+const say = (table, code) => (typeof table[code] === 'function' ? table[code]() : table[code]);
 const item = (symbol, amount, place, price, extra) => ({ symbol: String(symbol).toUpperCase(), amount, place, price, usd: price === null ? null : amount * price, ...extra });
 
 /** 子账户读取失败时不影响主账户：记一条提醒，place 标明缺哪块，汇总时会沿用那块的上次数据。 */
 async function optional(warnings, place, fn) {
   try { return await fn(); } catch (e) { warnings.push({ place, text: `${place}没读到：${e.message}` }); return []; }
 }
+
+const OTHER = '其他账户（折算）';
+const sumUsd = list => list.reduce((s, i) => s + (i.usd || 0), 0);
+/** 和交易所自己给的总额对一遍，差太多就提醒。有哪块没读到时不比，免得误报。 */
+function crossCheck(name, items, official, warnings) {
+  const mine = sumUsd(items);
+  if (warnings.some(w => w.place) || !(official > 0) || Math.abs(mine - official) <= Math.max(50, official * 0.05)) return;
+  warnings.push({ text: `这里读到约 $${Math.round(mine)}，${name}自己给的总额约 $${Math.round(official)}，差得有点多，请和 App 核对` });
+}
+/** 官方总值比明细多出来的部分（定期、双币等没有明细接口的产品），补成一行。 */
+const pushGap = (items, official, known) => { const gap = official - known; if (gap > 5 && gap > 0.02 * official) items.push(item('USDT', gap, OTHER, 1)); };
 
 /** 打开一次性长连接；onMsg 返回非 undefined 时结束。 */
 export function socket(url, { open, message, idle, timeout = 15000 }) {
@@ -80,7 +99,8 @@ export function socket(url, { open, message, idle, timeout = 15000 }) {
 
 // ==================== 币安 ====================
 function binanceError(code, msg) {
-  if (code === -2015 || code === -2014) return new UserError('密钥无效、没有读取权限，或者绑定了 IP 白名单');
+  if (code === -2008 || code === -2014) return new UserError('API Key 不对');
+  if (code === -2015) return new UserError(relay.on ? `密钥无效、没有读取权限，或者${ipBlocked().replace('这个密钥的', '')}` : '密钥无效、没有读取权限，或者绑定了 IP 白名单');
   if (code === -1022) return new UserError('Secret 不对（签名没通过）');
   if (code === -1021) return new UserError('时间对不上，请校准电脑时间后重试');
   return new UserError(`币安报错 ${code ?? ''} ${msg ?? ''}`.trim());
@@ -100,8 +120,16 @@ const coinPerps = (src, list, prices) => Promise.all((list || []).filter(p => nu
 }));
 
 export async function readBinance(acc, prices) {
+  await relayReady;
   const warnings = [], positions = [];
-  const spot = await socket('wss://ws-api.binance.com:443/ws-api/v3', {
+  const signed = async (url, params = {}, method = 'GET') => {
+    const qs = canonical({ ...params, recvWindow: 10000, timestamp: await now('binance') });
+    const r = await request(`${url}?${qs}&signature=${await hmacHex(acc.secret, qs)}`, { method, headers: { 'X-MBX-APIKEY': acc.key } });
+    if (!r.ok) throw binanceError(r.json?.code, r.json?.msg);
+    return r.json;
+  };
+  if (relay.on) await binanceReadOnly(signed);
+  const spot = relay.on ? (await signed('https://api.binance.com/api/v3/account', { omitZeroBalances: true })).balances : await socket('wss://ws-api.binance.com:443/ws-api/v3', {
     open: async send => {
       const params = { apiKey: acc.key, omitZeroBalances: true, recvWindow: 10000, timestamp: await now('binance') };
       send({ id: 'spot', method: 'account.status', params: { ...params, signature: await hmacHex(acc.secret, canonical(params)) } });
@@ -112,12 +140,6 @@ export async function readBinance(acc, prices) {
       return m.result.balances;
     },
   });
-  const signed = async url => {
-    const qs = canonical({ recvWindow: 10000, timestamp: await now('binance') });
-    const r = await request(`${url}?${qs}&signature=${await hmacHex(acc.secret, qs)}`, { headers: { 'X-MBX-APIKEY': acc.key } });
-    if (!r.ok) throw binanceError(r.json?.code, r.json?.msg);
-    return r.json;
-  };
 
   const book = await prices.book('binance');
   const items = await Promise.all(spot.map(async b => {
@@ -127,7 +149,7 @@ export async function readBinance(acc, prices) {
 
   // 统一账户（组合保证金）已经包含合约余额，读到就不再读普通合约，避免算两遍。
   const pm = await signed('https://papi.binance.com/papi/v1/balance').catch(e => {
-    if (/^连不上|超时/.test(e.message)) warnings.push({ place: '统一账户', text: `统一账户没读到：${e.message}` });
+    if (/连不上|超时|频繁|返回异常/.test(e.message)) warnings.push({ place: '统一账户', text: `统一账户没读到：${e.message}` });
     return null; // 其余报错说明没开通统一账户，属于正常情况
   });
   if (Array.isArray(pm)) {
@@ -149,7 +171,52 @@ export async function readBinance(acc, prices) {
     };
     await Promise.all([futures('U本位合约', 'https://fapi.binance.com/fapi/v3/account'), futures('币本位合约', 'https://dapi.binance.com/dapi/v1/account')]);
   }
+  if (relay.on) await binanceMore(signed, items, warnings, prices, Array.isArray(pm));
   return { items, warnings, positions };
+}
+
+const BINANCE_RIGHTS = { enableWithdrawals: '提币', permitsUniversalTransfer: '划转', enableInternalTransfer: '划转', enableSpotAndMarginTrading: '现货交易', enableMargin: '杠杆', enableFutures: '合约交易', enablePortfolioMarginTrading: '统一账户交易', enableVanillaOptions: '期权交易', enableFixApiTrade: '交易' };
+async function binanceReadOnly(signed) {
+  const p = await signed('https://api.binance.com/sapi/v1/account/apiRestrictions');
+  const bad = Object.keys(BINANCE_RIGHTS).find(k => p[k] === true);
+  if (bad) throw new NotReadOnly(BINANCE_RIGHTS[bad]);
+}
+/** 这几块币安不许网页直接读，只有经自己的服务器转发才读得到。 */
+async function binanceMore(signed, items, warnings, prices, unified) {
+  const sapi = (path, params, method) => signed('https://api.binance.com/sapi/v1/' + path, params, method);
+  const add = async (symbol, n, place) => { if (n) items.push(item(symbol, n, place, await prices.of(symbol))); };
+  const noMargin = e => { if (/does not exist/i.test(e.message)) return {}; throw e; }; // 没开通过杠杆账户
+  const locked = async () => {
+    const rows = [];
+    for (let current = 1; current <= 10; current++) {
+      const r = await sapi('simple-earn/locked/position', { size: 100, current });
+      rows.push(...r.rows || []);
+      if (!r.rows?.length || rows.length >= num(r.total)) break;
+    }
+    return rows;
+  };
+  const [funding, fixed, cross, isolated, wallets] = await Promise.all([
+    optional(warnings, '资金账户', () => sapi('asset/get-funding-asset', {}, 'POST')),
+    optional(warnings, '定期理财', locked),
+    // 统一账户的余额已经包含全仓杠杆
+    unified ? [] : optional(warnings, '全仓杠杆', async () => (await sapi('margin/account').catch(noMargin)).userAssets || []),
+    optional(warnings, '逐仓杠杆', async () => (await sapi('margin/isolated/account').catch(noMargin)).assets || []),
+    optional(warnings, OTHER, () => sapi('asset/wallet/balance', { quoteAsset: 'USDT' })),
+  ]);
+  await Promise.all([
+    ...funding.map(b => add(b.asset, num(b.free) + num(b.locked) + num(b.freeze) + num(b.withdrawing), '资金账户')),
+    ...fixed.map(r => add(r.asset, num(r.amount), '定期理财')),
+    ...cross.map(a => add(a.asset, num(a.netAsset), '全仓杠杆')),
+    ...isolated.flatMap(p => [p.baseAsset, p.quoteAsset]).filter(Boolean).map(a => add(a.asset, num(a.netAsset), '逐仓杠杆')),
+  ]);
+  if (!wallets.length) return;
+  const official = re => wallets.filter(w => re.test(w.walletName)).reduce((s, w) => s + num(w.balance), 0);
+  // 官方理财总值读到了，定期明细的缺口会在这里补齐，不能再沿用旧明细，否则会算两遍。
+  for (const w of warnings) if (w.place === '定期理财') delete w.place;
+  pushGap(items, official(/^earn/i), sumUsd(items.filter(i => i.place === '活期理财' || i.place === '定期理财')));
+  const others = official(/bot|copy|option/i);
+  if (others) items.push(item('USDT', others, OTHER, 1));
+  if (!unified) crossCheck('币安', items, official(/./), warnings);
 }
 
 // ==================== Aster（接口和币安同一套写法） ====================
@@ -175,7 +242,7 @@ export async function readAster(acc, prices) {
 
 // ==================== 欧易 ====================
 const OKX_ERR = {
-  50111: 'API Key 不对', 50113: 'Secret 不对（签名没通过）', 50105: 'Passphrase（API 密码）不对', 50110: '这个密钥绑定了 IP 白名单',
+  50111: 'API Key 不对', 50113: 'Secret 不对（签名没通过）', 50105: 'Passphrase（API 密码）不对', 50110: ipBlocked,
   50102: '时间对不上，请校准电脑时间后重试', 50119: 'API Key 不存在，或者不是欧易国际站的密钥', 50120: '这个密钥没有读取权限', 50011: '请求太频繁，请过一会儿再刷新',
 };
 export async function readOkx(acc, prices) {
@@ -185,7 +252,7 @@ export async function readOkx(acc, prices) {
     const r = await request('https://www.okx.com' + path, { headers: {
       'OK-ACCESS-KEY': acc.key, 'OK-ACCESS-PASSPHRASE': acc.pass, 'OK-ACCESS-TIMESTAMP': ts, 'OK-ACCESS-SIGN': await hmacB64(acc.secret, ts + 'GET' + path),
     } });
-    if (r.json?.code !== '0') throw new UserError(OKX_ERR[r.json?.code] || `欧易报错 ${r.json?.code ?? r.status} ${r.json?.msg ?? ''}`.trim());
+    if (r.json?.code !== '0') throw new UserError(say(OKX_ERR, r.json?.code) || `欧易报错 ${r.json?.code ?? r.status} ${r.json?.msg ?? ''}`.trim());
     return r.json.data;
   };
   const [cfg] = await get('/api/v5/account/config');
@@ -222,7 +289,7 @@ export async function readOkx(acc, prices) {
 }
 
 // ==================== Bybit ====================
-const BYBIT_ERR = { 10003: 'API Key 不对', 10004: 'Secret 不对（签名没通过）', 10005: '密钥没有这项读取权限', 10010: '这个密钥绑定了 IP 白名单', 10002: '时间对不上，请校准电脑时间后重试', 33004: '密钥已过期，请重新创建', 10006: '请求太频繁，请过一会儿再刷新' };
+const BYBIT_ERR = { 10003: 'API Key 不对', 10004: 'Secret 不对（签名没通过）', 10005: '密钥没有这项读取权限', 10010: ipBlocked, 10002: '时间对不上，请校准电脑时间后重试', 33004: '密钥已过期，请重新创建', 10006: '请求太频繁，请过一会儿再刷新' };
 export async function readBybit(acc, prices) {
   const warnings = [];
   const get = async (path, qs = '') => {
@@ -231,7 +298,7 @@ export async function readBybit(acc, prices) {
       'X-BAPI-API-KEY': acc.key, 'X-BAPI-TIMESTAMP': ts, 'X-BAPI-RECV-WINDOW': win, 'X-BAPI-SIGN': await hmacHex(acc.secret, ts + acc.key + win + qs),
     } });
     if (!r.json) throw new UserError(r.status === 401 ? 'API Key 或 Secret 不对' : `Bybit 返回异常（${r.status}）`);
-    if (r.json.retCode !== 0) throw new UserError(BYBIT_ERR[r.json.retCode] || `Bybit 报错 ${r.json.retCode} ${r.json.retMsg}`);
+    if (r.json.retCode !== 0) throw new UserError(say(BYBIT_ERR, r.json.retCode) || `Bybit 报错 ${r.json.retCode} ${r.json.retMsg}`);
     return r.json.result;
   };
   const info = await get('/v5/user/query-api');
@@ -325,6 +392,8 @@ function bitgetUnified(acc) {
   });
 }
 export async function readBitget(acc, prices) {
+  await relayReady;
+  if (relay.on) return bitgetRest(acc, prices);
   const items = [], warnings = [];
   let classic;
   try { classic = await bitgetClassic(acc); } catch (first) {
@@ -346,6 +415,122 @@ export async function readBitget(acc, prices) {
   if (classic.missing.length) warnings.push({ text: '部分合约账户没有返回数据（没开通的话可以忽略）' });
   return { items, warnings };
 }
+
+// 经服务器转发时用普通接口，能多读到资金账户、理财、机器人和合约持仓。
+const BITGET_REST = { 40006: 'API Key 不对', 40037: 'API Key 不对', 40009: 'Secret 不对（签名没通过）', 40011: 'Passphrase（API 口令）不对', 40012: 'API Key 或 Passphrase 不对', 40018: ipBlocked, 40014: '这个密钥没有读取权限', 40005: '时间对不上，请稍后重试', 40008: '时间对不上，请稍后重试' };
+async function bitgetRest(acc, prices) {
+  const items = [], warnings = [], positions = [];
+  const get = async (path, qs = '') => {
+    const ts = String(await now('bitget')), target = path + (qs && '?' + qs);
+    const r = await request('https://api.bitget.com' + target, { headers: { 'ACCESS-KEY': acc.key, 'ACCESS-PASSPHRASE': acc.pass, 'ACCESS-TIMESTAMP': ts, 'ACCESS-SIGN': await hmacB64(acc.secret, ts + 'GET' + target) } });
+    const code = r.json?.code;
+    if (code !== '00000') throw Object.assign(new UserError(say(BITGET_REST, code) || `Bitget 报错 ${code ?? r.status} ${r.json?.msg ?? ''}`.trim()), { auth: code in BITGET_REST && code !== '40014' });
+    return r.json.data;
+  };
+  const add = async (symbol, n, place, usd) => { if (n) items.push(item(symbol, n, place, usd ? usd / n : await prices.of(symbol, 'bitget'))); };
+  const info = await get('/api/v3/account/info').catch(e => { if (e.auth) throw e; return null; });
+  if (/write/.test(info?.permType || '')) throw new NotReadOnly('交易');
+
+  let spot, uta = null;
+  try { spot = await get('/api/v2/spot/account/assets', 'assetType=hold_only'); } catch (e) {
+    if (e.auth) throw e;
+    try { uta = await get('/api/v3/account/assets'); } catch { throw e; } // 不是统一账户，就报最初的错
+  }
+  const list = r => (Array.isArray(r) ? r : r?.list || []);
+  const hold = async p => {
+    const coin = p.marginCoin || 'USDT', inCoin = !/^USD/.test(coin), side = p.holdSide || p.posSide;
+    positions.push(position('合约持仓', p.symbol, side === 'short' ? -num(p.total) : num(p.total), num(p.total) * num(p.markPrice), num(p.unrealizedPL ?? p.unrealisedPnl) * (inCoin ? await prices.of(coin, 'bitget') ?? 0 : 1)));
+  };
+  const jobs = FUTURES.map(t => optional(warnings, '合约持仓', async () => list(await (uta ? get('/api/v3/position/current-position', 'category=' + t) : get('/api/v2/mix/position/all-position', 'productType=' + t)))));
+  const [earn, overview, funding, held, ...futures] = await Promise.all([
+    optional(warnings, '理财', () => get('/api/v2/earn/account/assets')),
+    optional(warnings, OTHER, () => get('/api/v2/account/all-account-balance')),
+    uta ? optional(warnings, '资金账户', () => get('/api/v3/account/funding-assets')) : [],
+    Promise.all(jobs),
+    ...(uta ? [] : FUTURES.map(t => optional(warnings, '合约', () => get('/api/v2/mix/account/accounts', 'productType=' + t)))),
+  ]);
+  await Promise.all([
+    ...(uta?.assets || []).map(c => add(c.coin, num(c.equity), '统一账户', num(c.usdValue))),
+    ...(spot || []).map(c => add(c.coin, num(c.available) + num(c.frozen) + num(c.locked), '现货')),
+    ...futures.flat().map(c => add(c.marginCoin, num(c.accountEquity), '合约')),
+    ...list(funding).map(c => add(c.coin, num(c.balance) || num(c.available) + num(c.frozen), '资金账户')),
+    ...list(earn).map(c => add(c.coin, num(c.amount), '理财')),
+    ...held.flat().filter(p => num(p.total)).map(hold),
+  ]);
+  const official = re => list(overview).filter(a => re.test(a.accountType)).reduce((s, a) => s + num(a.usdtBalance), 0);
+  if (list(overview).length) {
+    for (const w of warnings) if (w.place === '理财') delete w.place; // 缺口会按官方理财总值补齐
+    pushGap(items, official(/^earn/), sumUsd(items.filter(i => i.place === '理财')));
+    const others = official(uta ? /^bots?$/ : /^(bots?|margin|funding)$/);
+    if (others) items.push(item('USDT', others, OTHER, 1));
+    if (!uta) crossCheck('Bitget', items, official(/./), warnings);
+  }
+  return { items, warnings, positions };
+}
+
+// ==================== Gate（不允许网页直接访问，只能经自己的服务器转发） ====================
+const GATE_ERR = { INVALID_KEY: 'API Key 不对', INVALID_SIGNATURE: 'Secret 不对（签名没通过）', IP_FORBIDDEN: ipBlocked, REQUEST_EXPIRED: '时间对不上，请稍后重试', FORBIDDEN: '密钥没有这项读取权限', READ_ONLY: '密钥没有这项读取权限', TOO_MANY_REQUESTS: '请求太频繁，请过一会儿再刷新' };
+const GATE_AUTH = new Set(['INVALID_KEY', 'INVALID_SIGNATURE', 'IP_FORBIDDEN', 'REQUEST_EXPIRED']);
+export async function readGate(acc, prices) {
+  await relayReady;
+  if (!relay.on) throw new UserError('Gate 不允许网页直接读取，要用部署在自己服务器上的看板打开');
+  const items = [], warnings = [], positions = [], empty = await sha512Hex('');
+  const get = async (path, qs = '') => {
+    const full = '/api/v4' + path, ts = String(Math.floor(await now('gate') / 1000));
+    const r = await request(`https://api.gateio.ws${full}${qs && '?' + qs}`, { headers: { KEY: acc.key, Timestamp: ts, SIGN: await hmacHex512(acc.secret, ['GET', full, qs, empty, ts].join('\n')) } });
+    if (r.ok) return r.json;
+    const label = r.json?.label;
+    throw Object.assign(new UserError(say(GATE_ERR, label) || `Gate 报错 ${label ?? r.status} ${r.json?.message ?? ''}`.trim()), { label });
+  };
+  const add = async (symbol, n, place) => { if (n) items.push(item(symbol, n, place, await prices.of(symbol, 'gate'))); };
+
+  const keys = await get('/account/main_keys').catch(e => { if (GATE_AUTH.has(e.label)) throw e; return []; });
+  const mine = [].concat(keys || []).find(k => k.key === acc.key);
+  if (mine?.perms?.some(p => p.read_only === false)) throw new NotReadOnly('交易或提币');
+
+  const uni = await get('/unified/accounts').catch(e => {
+    if (GATE_AUTH.has(e.label)) throw e;
+    if (e.label === 'FORBIDDEN') warnings.push({ text: '密钥没勾“统一账户”的读取权限。如果你开了统一账户，请补上，否则会少算' });
+    return null; // 其余报错说明没开通统一账户，属于正常情况
+  });
+  const unified = !!uni && uni.mode !== 'classic' && Object.values(uni.balances || {}).some(b => num(b.equity) || num(b.iso_balance));
+  const [spot, usdtM, btcM, lends, total, held, heldBtc] = await Promise.all([
+    unified ? [] : optional(warnings, '现货', () => get('/spot/accounts')),
+    unified ? [] : optional(warnings, '合约', async () => [await get('/futures/usdt/accounts').catch(gateNoFutures)]),
+    unified ? [] : optional(warnings, '合约', async () => [await get('/futures/btc/accounts').catch(gateNoFutures)]),
+    optional(warnings, '余币宝', () => get('/earn/uni/lends', 'limit=100')),
+    optional(warnings, OTHER, async () => [await get('/wallet/total_balance', 'currency=USDT')]),
+    ...['usdt', 'btc'].map(c => optional(warnings, '合约持仓', async () => [].concat(await get(`/futures/${c}/positions`, 'holding=true').catch(gateNoFutures) || []))),
+  ]);
+  if (unified) {
+    const coins = await Promise.all(Object.entries(uni.balances).map(async ([c, b]) => ({ c, cross: num(b.equity), iso: num(b.iso_balance), px: await prices.of(c, 'gate') })));
+    const official = num(uni.unified_account_total_equity), off = f => Math.abs(coins.reduce((s, x) => s + f(x) * (x.px || 0), 0) - official);
+    const withIso = x => x.cross + x.iso, useIso = !official || off(withIso) < off(x => x.cross); // 逐仓余额是否已含在权益里，以官方总值为准
+    await Promise.all(coins.map(x => add(x.c, useIso ? withIso(x) : x.cross, '统一账户')));
+  }
+  const inUnified = c => (unified ? num(uni.balances[c]?.funding) : 0); // 余币宝当保证金时，已经算在统一账户权益里
+  await Promise.all([
+    ...spot.map(b => add(b.currency, num(b.available) + num(b.locked), '现货')),
+    ...[...usdtM, ...btcM].filter(Boolean).map(a => add(a.currency, num(a.total) + num(a.unrealised_pnl), '合约')),
+    ...lends.map(l => add(l.currency, Math.max(0, (num(l.current_amount) || num(l.amount)) - inUnified(l.currency)), '余币宝')),
+  ]);
+  const btc = await prices.of('BTC', 'gate') ?? 0;
+  for (const [list, px] of [[held, 1], [heldBtc, btc]]) for (const p of list) if (num(p.size)) positions.push(position('合约持仓', p.contract, num(p.size), num(p.value) * px, num(p.unrealised_pnl) * px));
+
+  const d = total[0]?.details;
+  if (d) {
+    const lent = lends.reduce((s, l) => s + (l.current_amount || l.amount ? 1 : 0), 0) ? sumUsd(items.filter(i => i.place === '余币宝')) : 0;
+    for (const w of warnings) if (w.place === '余币宝') delete w.place; // 缺口会按官方理财总值补齐
+    if (!unified) pushGap(items, num(d.finance?.amount), lent);
+    const skip = new Set(['spot', 'futures', 'finance', ...(unified ? ['cross_margin', 'delivery', 'options'] : [])]);
+    const others = Object.entries(d).filter(([k]) => !skip.has(k)).reduce((s, [, v]) => s + num(v.amount), 0);
+    if (others) items.push(item('USDT', others, OTHER, 1));
+    crossCheck('Gate ', items, num(total[0].total?.amount), warnings);
+  }
+  return { items, warnings, positions };
+}
+/** 没开通过合约账户时 Gate 会报 USER_NOT_FOUND，属于正常情况。 */
+const gateNoFutures = e => { if (e.label === 'USER_NOT_FOUND') return null; throw e; };
 
 /** 密钥权限过大：直接拒绝保存。 */
 export class NotReadOnly extends UserError {

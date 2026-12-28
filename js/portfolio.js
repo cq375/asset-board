@@ -6,7 +6,7 @@ import { num, pool } from './util.js';
 
 const HALF_HOUR = 1800e3, DAY = 86400e3;
 export const emptyState = () => ({
-  v: 1, settings: { cur: 'CNY', hideSmall: true, lockMin: 15, zerion: '', debank: '' },
+  v: 1, settings: { cur: 'CNY', hideSmall: true, lockMin: 15, zerion: '', debank: '', relayKey: '' },
   exchanges: [], wallets: [], manual: [], ignored: [], results: {}, history: [], fx: null,
 });
 

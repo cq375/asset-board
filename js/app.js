@@ -1,7 +1,8 @@
 // 界面与流程。数据读取见 exchanges.js / chains.js，计算见 portfolio.js，加密见 vault.js。
 import { h, uid, fmtMoney, fmtPrice, fmtAmount, fmtPct, ago, UserError } from './util.js';
 import * as vault from './vault.js';
-import { EXCHANGES, NotReadOnly, SELF_CHECK } from './exchanges.js';
+import { EXCHANGES, NotReadOnly, selfCheck } from './exchanges.js';
+import { relay, exitIp } from './relay.js';
 import { detectAddress, KIND_NAME } from './chains.js';
 import { emptyState, refresh, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
 import { Prices } from './prices.js';
@@ -39,7 +40,7 @@ function save() {
   return saving;
 }
 function lock() {
-  S = null; K = null; demo = false; busy = null; ui.open.clear(); ui.group = null; ui.type = 'all'; ui.by = 'account';
+  relay.key = ''; S = null; K = null; demo = false; busy = null; ui.open.clear(); ui.group = null; ui.type = 'all'; ui.by = 'account';
   document.querySelector('dialog')?.remove();
   gate();
 }
@@ -115,6 +116,7 @@ function gate(mode) {
 
 function enter() {
   lastTouch = Date.now(); render();
+  if (relay.on) exitIp().catch(() => {});
   if (!demo && accounts(S).length) doRefresh();
 }
 
@@ -146,6 +148,7 @@ addEventListener('storage', async e => {
 // ==================== 主界面 ====================
 function render() {
   if (!S) return;
+  relay.key = S.settings.relayKey || '';
   const keep = document.activeElement?.dataset?.k;
   const sum = summarize(S), empty = !sum.accounts.length;
   app.replaceChildren(header(), h('main', {}, demo && h('p', { className: 'banner' }, '这是演示数据，全部是编的。', btn('退出演示', lock, 'link')),
@@ -334,15 +337,34 @@ async function tryRead(type, src) {
   return { ...r, at: Date.now() };
 }
 
+/** 部署在自己服务器上时才显示：填访问口令、查看交易所白名单要填的 IP。 */
+function relayBox(redraw) {
+  if (!relay.available) return null;
+  if (!relay.on) {
+    const key = secretInput();
+    return h('div', {}, h('h3', {}, '先启用服务器转发'), h('p', { className: 'note' }, '启用后，交易所的查询从你的服务器发出，密钥就能绑定服务器的固定 IP。每台设备只用填一次。'),
+      form([field('访问口令', key)], '启用', async () => {
+        const v = key.value.trim(), r = await exitIp(v).catch(() => ({ error: '连不上你的服务器，请检查网络' }));
+        if (r.error) throw new UserError(r.error);
+        S.settings.relayKey = relay.key = v; save(); redraw(); toast('服务器转发已启用');
+      }));
+  }
+  const ip = h('b', {}, relay.ip || '正在查询…');
+  if (!relay.ip) exitIp().then(r => { ip.textContent = r.ip || r.error; }, () => { ip.textContent = '连不上你的服务器'; });
+  return h('ul', { className: 'items' }, h('li', {}, h('span', {}, h('small', {}, '创建交易所密钥时，IP 白名单填这个'), ip),
+    btn('复制', async () => { await navigator.clipboard.writeText(relay.ip); toast('IP 已复制'); }),
+    btn('停用', () => { S.settings.relayKey = relay.key = ''; save(); redraw(); }, 'danger')));
+}
+
 function tabExchanges(redraw) {
-  const ex = h('select', {}, Object.entries(EXCHANGES).map(([id, x]) => h('option', { value: id }, x.name)));
+  const ex = h('select', {}, Object.entries(EXCHANGES).filter(([, x]) => relay.on || !x.relayOnly).map(([id, x]) => h('option', { value: id }, x.name)));
   const spot = h('div', {});
   const draw = () => {
     const X = EXCHANGES[ex.value], label = textInput({ maxlength: '20', placeholder: X.name }), key = textInput({ required: true }), secret = secretInput(), pass = X.pass ? secretInput() : null;
-    const needConfirm = SELF_CHECK.has(ex.value), ok = h('input', { type: 'checkbox', required: true });
-    spot.replaceChildren(h('p', { className: 'note' }, X.guide), X.gap ? h('p', { className: 'note' }, X.gap) : '', form([
+    const needConfirm = selfCheck(ex.value), ok = h('input', { type: 'checkbox', required: true });
+    spot.replaceChildren(h('p', { className: 'note' }, X.guide + (relay.on ? 'IP 白名单填上面那个 IP。' : X.noIp || '')), X.gap && (X.always || !relay.on) ? h('p', { className: 'note' }, X.gap) : '', form([
       field('备注名（可不填）', label), field('API Key', key), field('Secret Key', secret), pass && field('Passphrase', pass, '创建密钥时你自己设的那个，不是登录密码'),
-      needConfirm && h('label', { className: 'check' }, ok, '我确认这个密钥只勾了读取权限（这家的权限网页查不到，只能靠你确认）'),
+      needConfirm && h('label', { className: 'check' }, ok, '我确认这个密钥只勾了读取权限（这家的权限不能完全自动查到，要靠你确认）'),
     ], '测试并保存', async ({ extra }) => {
       const src = { id: uid(), ex: ex.value, label: label.value.trim(), key: key.value.trim(), secret: secret.value.trim(), ...(pass && { pass: pass.value }) };
       if (S.exchanges.some(x => x.key === src.key)) throw new UserError('这个密钥已经添加过了');
@@ -356,7 +378,7 @@ function tabExchanges(redraw) {
     }));
   };
   ex.addEventListener('change', draw); draw();
-  return [listOf(S.exchanges.map(x => itemRow(x.label || EXCHANGES[x.ex].name, `${EXCHANGES[x.ex].name}，密钥尾号 ${x.key.slice(-4)}${tagsOf(x)}`, x.label || EXCHANGES[x.ex].name, drop('exchanges', x.id, redraw), editor(x, redraw))), '还没有添加交易所。'),
+  return [relayBox(redraw), listOf(S.exchanges.map(x => itemRow(x.label || EXCHANGES[x.ex].name, `${EXCHANGES[x.ex].name}，密钥尾号 ${x.key.slice(-4)}${tagsOf(x)}`, x.label || EXCHANGES[x.ex].name, drop('exchanges', x.id, redraw), editor(x, redraw))), '还没有添加交易所。'),
     h('h3', {}, '添加交易所'), field('交易所', ex), spot];
 }
 
@@ -387,16 +409,16 @@ function tabWallets(redraw) {
 }
 
 const SOURCE_INFO = {
-  zerion: { title: 'Zerion（免费，只能在本机打开时用）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。Zerion 规定只有本机打开的网页能用，部署在网址上的不行。' },
+  zerion: { title: 'Zerion（免费）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。' },
   debank: { title: 'DeBank（付费，网页版也能用）', url: 'https://cloud.debank.com', text: '覆盖的 EVM 链和协议更多，需要在它那里先买额度。两个都填的话，EVM 优先用 DeBank，失败了自动换 Zerion。' },
 };
-const LOCAL_HINT = '你现在用的是网页版，这一项用不了。想免费读到 DeFi 仓位，可以在苹果电脑上下载这个项目，双击“启动看板.command”打开，再用备份文件把数据搬过去。';
+const LOCAL_HINT = 'Zerion 规定只有本机打开的网页能用，你现在用的是网页版，所以这一项用不了。想免费读到 DeFi 仓位，可以在苹果电脑上下载这个项目，双击“启动看板.command”打开，再用备份文件把数据搬过去。';
 function tabSources(redraw) {
   return [h('p', { className: 'note' }, '都可以不填。填了之后，对应的服务能看到你查询了哪些地址。为了省额度，同一个钱包半小时内只会重新查一次，手动点“刷新”除外。'),
     Object.entries(SOURCE_INFO).map(([id, x]) => {
       const key = secretInput(), name = INDEXERS[id].name;
       return [h('h3', {}, x.title), h('p', { className: 'note' }, x.text, ' 创建地址：', h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, new URL(x.url).host)),
-        S.settings[id] ? h('ul', { className: 'items' }, itemRow(usable(id) ? `${name} 已启用` : `${name} 已保存，网页版不会使用`, `尾号 ${S.settings[id].slice(-4)}`, `${name} Key`, () => { S.settings[id] = ''; save(); redraw(); })) : !usable(id) ? h('p', { className: 'note' }, LOCAL_HINT) :
+        S.settings[id] ? h('ul', { className: 'items' }, itemRow(usable(id) ? `${name} 已启用` : `${name} 已保存，网页版不会使用`, `尾号 ${S.settings[id].slice(-4)}`, `${name} Key`, () => { S.settings[id] = ''; save(); redraw(); })) : !usable(id) ? h('p', { className: 'note' }, relay.available ? '先到“交易所”那一页启用服务器转发，这里就能用了。' : LOCAL_HINT) :
           form([field(`${name} Key`, key)], '测试并启用', async () => {
             const v = key.value.trim(); if (!/^[\x21-\x7e]+$/.test(v)) throw new UserError('Key 里有不该出现的字符，请重新复制');
             await INDEXERS[id].read(S.wallets.find(w => INDEXERS[id].kinds.includes(w.kind))?.address || '0x0000000000000000000000000000000000000001', v, []);

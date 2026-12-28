@@ -2,6 +2,7 @@
 // 用 DeBank 读 DeFi 仓位、Hyperliquid 改为直读，这个思路来自 your-quantguy/crypto-portfolio-tracker-oss（MIT）；
 // 多个数据源依次尝试、失败自动换下一个，这个思路来自 0xRabit/dsh-crypto-portfolio（MIT）。
 import { request, num, sleep, UserError } from './util.js';
+import { relay } from './relay.js';
 
 // 这些平台由看板自己直接读取，数据服务里的要跳过，避免算两遍。
 const DIRECT = /^(hyperliquid|lighter)\b/i;
@@ -81,11 +82,11 @@ async function debank(address, key, skip) {
 
 export const INDEXERS = {
   debank: { name: 'DeBank', kinds: ['evm'], read: debank },
-  // Zerion 官方规定：网页里只允许 localhost 访问，部署到网址上会被它拒绝。
+  // Zerion 官方规定：网页里只允许 localhost 访问，部署到网址上会被它拒绝；由自己的服务器转发则不受限制。
   zerion: { name: 'Zerion', kinds: ['evm', 'solana'], read: zerion, localOnly: true },
 };
 const host = globalThis.location?.hostname;
 export const isLocal = !host || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.local');
-export const usable = id => isLocal || !INDEXERS[id].localOnly;
+export const usable = id => isLocal || relay.on || !INDEXERS[id].localOnly;
 /** 这个钱包能用哪些数据服务，按优先顺序。 */
 export const indexersFor = (kind, keys) => Object.entries(INDEXERS).filter(([id, x]) => keys[id] && usable(id) && x.kinds.includes(kind)).map(([id, x]) => ({ ...x, key: keys[id] }));

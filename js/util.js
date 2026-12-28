@@ -1,4 +1,5 @@
 // 通用小工具：联网、数字格式、生成页面元素。
+import { relayed, forward } from './relay.js';
 export const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export const uid = () => [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('');
@@ -11,6 +12,12 @@ export async function request(url, { method = 'GET', headers, body, timeout = 20
   const host = new URL(url).host;
   let res, text;
   try {
+    if (relayed(url)) {
+      const r = await forward(url, method, headers);
+      if (r.error) throw new UserError(r.error);
+      let j = null; try { j = JSON.parse(r.body); } catch { /* 不是 JSON，留空 */ }
+      return { ok: r.status >= 200 && r.status < 300, status: r.status, json: j };
+    }
     res = await fetch(url, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
@@ -18,6 +25,7 @@ export async function request(url, { method = 'GET', headers, body, timeout = 20
     });
     text = await res.text();
   } catch (e) {
+    if (e instanceof UserError) throw e;
     throw new UserError(e.name === 'TimeoutError' ? `${host} 响应超时` : `连不上 ${host}，请检查网络或代理`);
   }
   let json = null;

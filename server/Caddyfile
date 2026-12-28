@@ -1,0 +1,21 @@
+# 把 board.example.com 换成你的域名。HTTPS 证书由 Caddy 自动申请和续期。
+board.example.com {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		-Server
+	}
+	handle /relay* {
+		request_body {
+			max_size 32KB
+		}
+		reverse_proxy 127.0.0.1:8787
+	}
+	handle {
+		root * /var/www/asset-board
+		header Cache-Control no-cache
+		file_server
+	}
+}

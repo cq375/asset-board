@@ -31,6 +31,7 @@ const TICKERS = {
   okx: async () => bookFromPairs((await getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT')).data.map(x => [x.instId, x.last]), '-'),
   bybit: async () => bookFromPairs((await getJson('https://api.bybit.com/v5/market/tickers?category=spot')).result.list.map(x => [x.symbol, x.lastPrice])),
   aster: async () => bookFromPairs((await getJson('https://sapi.asterdex.com/api/v1/ticker/price')).filter(x => Date.now() - x.time < 86400e3).map(x => [x.symbol, x.price])),
+  gate: async () => bookFromPairs((await getJson('https://api.gateio.ws/api/v4/spot/tickers')).map(x => [x.currency_pair, x.last]), '_'),
   bitget: async () => bookFromPairs((await getJson('https://api.bitget.com/api/v2/spot/market/tickers')).data.map(x => [x.symbol, x.lastPr])),
 };
 

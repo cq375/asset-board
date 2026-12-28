@@ -1,3 +1,5 @@
 .DS_Store
 *备份*.json
+__pycache__/
+访问口令.txt
 .env*
