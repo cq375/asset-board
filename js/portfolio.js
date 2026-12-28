@@ -2,7 +2,7 @@
 import { EXCHANGES } from './exchanges.js';
 import { readWallet } from './chains.js';
 import { Prices, usdCny, isStable, RENAMED } from './prices.js';
-import { num, pool } from './util.js';
+import { num } from './util.js';
 
 const HALF_HOUR = 1800e3, DAY = 86400e3;
 export const emptyState = () => ({
@@ -34,7 +34,7 @@ export function readAccount(acc, s, prices, { force = false } = {}) {
   if (acc.type === 'cex') return EXCHANGES[acc.src.ex].read(acc.src, prices);
   if (acc.type === 'manual') return readManual(s, prices);
   const prev = s.results[acc.id];
-  const reuse = !force && prev?.fullAt > Date.now() - HALF_HOUR ? { at: prev.fullAt, items: prev.items.filter(i => i.src === 'full') } : null;
+  const reuse = !force && prev?.fullAt > Date.now() - DAILY ? { at: prev.fullAt, items: prev.items.filter(i => i.src === 'full') } : null;
   const skip = s.exchanges.some(x => x.ex === 'aster') ? ['aster'] : [];
   return readWallet(acc.src, { keys: { zerion: s.settings.zerion, debank: s.settings.debank }, reuse, skip });
 }
@@ -72,18 +72,38 @@ export function fillGaps(result, prev) {
   return { ...result, items, positions, warnings };
 }
 
-/** 刷新全部（或 only 指定的账户）。每完成一个就调用 onStep。 */
-export async function refresh(s, { force = false, only, onStep = () => {} } = {}) {
+// ---------- 什么时候更新 ----------
+/** 每个账户一天更新一次。用 20 小时，这样每天差不多同一时间打开都会更新。 */
+export const DAILY = 20 * 3600e3;
+/** 没读到的隔一阵再试，8 小时内最多再试 4 次，还不行就等第二天。 */
+const RETRY = [0.5, 1, 2, 4].map(h => h * 3600e3);
+const missing = r => !!r.error || (r.warnings || []).some(w => w.degraded || w.scan || w.chain || w.place);
+
+export function dueAt(r) {
+  if (!r) return 0;
+  if (r.retryAt) return r.retryAt;
+  if (r.retryAt === undefined && missing(r)) return 0; // 旧版本留下的、没读全的结果
+  return r.at ? r.at + DAILY : 0;
+}
+/** 现在该读哪些账户：先是手动要求的（want），再是从没读过的，最后按到期先后。 */
+export function pending(s, want = new Set(), now = Date.now()) {
+  const due = a => dueAt(s.results[a.id]), rank = a => (want.has(a.id) ? 0 : s.results[a.id]?.at ? 2 : 1);
+  return accounts(s).filter(a => want.has(a.id) || due(a) <= now).sort((a, b) => rank(a) - rank(b) || due(a) - due(b));
+}
+
+export async function updateRate(s) {
   if (!s.fx || s.fx.at < Date.now() - DAY / 2) await usdCny().then(rate => { s.fx = { rate, at: Date.now() }; }).catch(() => {});
-  const prices = new Prices();
-  await pool(accounts(s).filter(a => !only || a.id === only), 4, async acc => {
-    const prev = s.results[acc.id];
-    let next;
-    try { next = { ...fillGaps(await readAccount(acc, s, prices, { force }), prev), at: Date.now() }; }
-    catch (e) { next = { items: [], warnings: [], ...prev, error: e.message || '读取失败', errorAt: Date.now() }; }
-    if (accounts(s).some(a => a.id === acc.id)) s.results[acc.id] = next; // 刷新途中被删掉的账户不写回
-    onStep();
-  });
+}
+/** 读一个账户，写回结果，并定好下次什么时候读。 */
+export async function readOne(s, acc, prices, { force = false } = {}) {
+  const prev = s.results[acc.id];
+  let next, failed = true;
+  try { const raw = await readAccount(acc, s, prices, { force }); failed = missing(raw); next = { ...fillGaps(raw, prev), at: Date.now() }; }
+  catch (e) { next = { items: [], warnings: [], ...prev, error: e.message || '读取失败', errorAt: Date.now() }; }
+  const tries = failed ? (prev?.tries || 0) + 1 : 0;
+  next.retryAt = failed ? Date.now() + (RETRY[tries - 1] ?? DAILY) : null;
+  next.tries = tries > RETRY.length ? 0 : tries;
+  if (accounts(s).some(a => a.id === acc.id)) s.results[acc.id] = next; // 读取途中被删掉的账户不写回
   for (const id of Object.keys(s.results)) if (!accounts(s).some(a => a.id === id)) delete s.results[id];
   record(s);
 }

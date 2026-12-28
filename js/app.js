@@ -4,7 +4,7 @@ import * as vault from './vault.js';
 import { EXCHANGES, NotReadOnly, selfCheck } from './exchanges.js';
 import { relay, exitIp } from './relay.js';
 import { detectAddress, KIND_NAME } from './chains.js';
-import { emptyState, refresh, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
+import { emptyState, pending, readOne, updateRate, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
 import { Prices } from './prices.js';
 import { lineChart } from './chart.js';
 import { INDEXERS, usable } from './indexers.js';
@@ -12,12 +12,14 @@ import { checkup, LIMITS } from './health.js';
 import { demoState } from './demo.js';
 
 const app = document.getElementById('app');
-const REFRESH_EVERY = 5 * 60e3;
+const GAP = 15e3, FRESH = 5 * 60e3; // 自动更新时两个账户之间歇一会儿；手动刷新跳过几分钟内刚读过的
 let S = null;          // 解锁后的全部数据（只在内存里）
 let K = null;          // 解锁后的钥匙（不可导出）
 let demo = false;
-let busy = null;       // 刷新进度 { done, all }
-let lastRefresh = 0, lastTouch = Date.now();
+let busy = null;       // 更新进度 { left 还剩几个, fast 是不是手动刷新 }
+let wake = () => {};   // 打断两个账户之间的等待
+const want = new Set(); // 手动要求马上读的账户
+let lastTouch = Date.now();
 const ui = { type: 'all', group: null, by: 'account', range: 30, open: new Set() };
 const REPO = 'https://github.com/cq375/asset-board';
 
@@ -40,7 +42,7 @@ function save() {
   return saving;
 }
 function lock() {
-  relay.key = ''; S = null; K = null; demo = false; busy = null; ui.open.clear(); ui.group = null; ui.type = 'all'; ui.by = 'account';
+  relay.key = ''; S = null; K = null; demo = false; busy = null; want.clear(); wake(); ui.open.clear(); ui.group = null; ui.type = 'all'; ui.by = 'account';
   document.querySelector('dialog')?.remove();
   gate();
 }
@@ -119,25 +121,49 @@ function gate(mode) {
 function enter() {
   lastTouch = Date.now(); render();
   if (relay.on) exitIp().catch(() => {});
-  if (!demo && accounts(S).length) doRefresh();
+  if (!demo) run();
 }
 
 // ==================== 刷新 ====================
-async function doRefresh({ force = false, only } = {}) {
+// 不赶时间：到期的账户排队，一次只读一个。手动点“刷新”才会马上全部读一遍。
+function doRefresh({ force = false, only } = {}) {
   if (demo) return toast('这是演示数据，不会真的去读取');
-  if (busy || !accounts(S).length) return;
   if (only && !accounts(S).some(a => a.id === only)) { delete S.results[only]; record(S); save(); return render(); }
-  const s = S, all = only ? 1 : accounts(s).length;
-  busy = { done: 0, all }; lastRefresh = Date.now(); render();
-  try { await refresh(s, { force, only, onStep: () => { if (S === s && busy) { busy.done++; render(); } } }); } finally {
-    if (S === s) { busy = null; await save(); render(); } else busy = null;
-  }
+  for (const a of accounts(S)) if (force || a.id === only) want.add(a.id);
+  if (busy) { busy.fast ||= want.size > 0; wake(); render(); } else run();
+}
+function refreshAll() {
+  if (demo) return doRefresh();
+  const old = accounts(S).filter(a => { const r = S.results[a.id]; return !r?.at || r.retryAt || Date.now() - r.at > FRESH; });
+  if (!old.length) return toast('几分钟前刚更新过，不用再刷');
+  for (const a of old) want.add(a.id);
+  doRefresh();
+}
+async function run() {
+  const s = S; let list = pending(s, want);
+  if (!list.length) return;
+  const me = busy = { left: list.length, fast: want.size > 0 }, on = () => busy === me && S === s, prices = new Prices();
+  render();
+  try {
+    await updateRate(s);
+    while (on() && (list = pending(s, want)).length) {
+      const acc = list[0], force = want.delete(acc.id);
+      me.left = list.length; me.fast = force || want.size > 0; render();
+      await readOne(s, acc, prices, { force });
+      if (!on()) return;
+      list = pending(s, want); me.left = list.length; me.fast = want.size > 0;
+      await save(); if (!on()) return;
+      render();
+      if (list.length) await new Promise(r => { wake = r; setTimeout(r, me.fast || !s.results[list[0].id]?.at ? 1500 : GAP); });
+    }
+  } finally { if (busy === me) { busy = null; render(); } }
 }
 setInterval(() => {
   if (!S || demo) return;
   const m = S.settings.lockMin;
   if (m && Date.now() - lastTouch > m * 60e3) return lock();
-  if (!document.hidden && !document.querySelector('dialog') && Date.now() - lastRefresh > REFRESH_EVERY) doRefresh();
+  for (const e of app.querySelectorAll('[data-ago]')) e.textContent = ago(Number(e.dataset.ago)) + '更新'; // 一天才更新一次，时间要自己走
+  if (!busy && !document.querySelector('dialog')) run();
 }, 20e3);
 for (const ev of ['pointerdown', 'keydown', 'scroll']) addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true });
 // 另一个标签页改了数据：同步过来，免得互相覆盖
@@ -194,10 +220,11 @@ function hero(sum) {
   return h('section', { className: 'hero' },
     h('div', {}, h('p', { className: 'label' }, '总资产'), h('p', { className: 'big' }, times.length ? figure(money(sum.total)) : '读取中…'),
       changes.some(([c]) => c) && h('div', { className: 'deltas' }, changes.map(delta)),
-      failed.length > 0 && h('p', { className: 'warn' }, `⚠ ${failed.length} 个账户这次没读到，${failed.some(a => a.loaded) ? '总额里用的是它们上次的数据' : '总额不包含它们'}`),
+      failed.length > 0 && h('p', { className: 'warn' }, `⚠ ${failed.length} 个账户这次没读到，${failed.some(a => a.loaded) ? '总额里用的是它们上次的数据' : '总额不包含它们'}，过一阵会自动再试`),
       waiting.length > 0 && !busy && h('p', { className: 'warn' }, `⚠ ${waiting.length} 个账户还没读取，点“刷新”`)),
-    h('div', { className: 'fresh' }, btn(busy ? `刷新中 ${busy.done}/${busy.all}` : '刷新', () => doRefresh({ force: true }), 'primary', { disabled: !!busy, 'data-k': 'refresh' }),
-      times.length > 0 && h('small', {}, ago(Math.max(...times)) + '更新')),
+    h('div', { className: 'fresh' }, btn(busy?.fast ? `刷新中，剩 ${busy.left} 个` : '刷新', refreshAll, 'primary', { disabled: !!busy?.fast, 'data-k': 'refresh' }),
+      busy && !busy.fast ? h('small', {}, `正在慢慢更新，还剩 ${busy.left} 个`) : times.length > 0 && h('small', { 'data-ago': String(Math.min(...times)) }, ago(Math.min(...times)) + '更新'),
+      h('small', {}, '每天自动更新一次')),
     kinds(sum));
 }
 
@@ -451,12 +478,12 @@ function tabWallets(redraw) {
 }
 
 const SOURCE_INFO = {
-  zerion: { title: 'Zerion（免费）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。' },
+  zerion: { title: 'Zerion（免费）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及 EVM 上的质押、借贷、流动性仓位。Solana 的 DeFi 仓位它还读不到。' },
   debank: { title: 'DeBank（付费，网页版也能用）', url: 'https://cloud.debank.com', text: '覆盖的 EVM 链和协议更多，需要在它那里先买额度。两个都填的话，EVM 优先用 DeBank，失败了自动换 Zerion。' },
 };
 const LOCAL_HINT = 'Zerion 规定只有本机打开的网页能用，你现在用的是网页版，所以这一项用不了。想免费读到 DeFi 仓位，可以在苹果电脑上下载这个项目，双击“启动看板.command”打开，再用备份文件把数据搬过去。';
 function tabSources(redraw) {
-  return [h('p', { className: 'note' }, '都可以不填。填了之后，对应的服务能看到你查询了哪些地址。为了省额度，同一个钱包半小时内只会重新查一次，手动点“刷新”除外。'),
+  return [h('p', { className: 'note' }, '都可以不填。填了之后，对应的服务能看到你查询了哪些地址。为了省额度，同一个钱包一天只查一次，手动点“刷新”除外。'),
     Object.entries(SOURCE_INFO).map(([id, x]) => {
       const key = secretInput(), name = INDEXERS[id].name;
       return [h('h3', {}, x.title), h('p', { className: 'note' }, x.text, ' 创建地址：', h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, new URL(x.url).host)),

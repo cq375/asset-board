@@ -16,29 +16,43 @@ const zerionLane = lane(400), debankLane = lane(120);
 const ZERION_CHAIN = { 'binance-smart-chain': 'BNB Chain', avalanche: 'Avalanche', ethereum: 'Ethereum', base: 'Base', arbitrum: 'Arbitrum', optimism: 'Optimism', polygon: 'Polygon', solana: 'Solana', hyperevm: 'HyperEVM' };
 const ZERION_KIND = { deposit: '存入', loan: '借款', locked: '锁仓', staked: '质押', reward: '待领取', investment: '投资' };
 
+/**
+ * 存进 DeFi 后拿到的凭证（例如 aToken）有时会和存款本身各报一行，只能算一次。
+ * 判断方法来自 Zerion 官方文档 recipes/defi-positions。
+ */
+function dropReceipts(rows) {
+  const chainOf = p => p.relationships?.chain?.data?.id || '';
+  const keys = (p, info) => (info?.implementations || []).filter(x => x.chain_id === chainOf(p) && x.address).map(x => `${x.chain_id}:${x.address.toLowerCase()}`);
+  const receipts = new Set(rows.flatMap(p => keys(p, p.attributes.receipt?.fungible_info)));
+  return rows.filter(p => p.attributes.position_type !== 'wallet' || (p.attributes.flags?.displayable !== false && !keys(p, p.attributes.fungible_info).some(k => receipts.has(k))));
+}
+
 async function zerion(address, apiKey, skip) {
-  const items = [];
-  let url = `https://api.zerion.io/v1/wallets/${address}/positions/?currency=usd&sort=value&` + new URLSearchParams({ 'filter[positions]': 'no_filter', 'filter[trash]': 'only_non_trash' });
+  const rows = [], items = [];
+  // Zerion 还不支持 Solana 的 DeFi 仓位，要了会返回 400
+  const positions = address.startsWith('0x') ? 'no_filter' : 'only_simple';
+  let url = `https://api.zerion.io/v1/wallets/${address}/positions/?currency=usd&sort=value&` + new URLSearchParams({ 'filter[positions]': positions, 'filter[trash]': 'only_non_trash' });
   for (let page = 0; url && page < 10; page++) {
     const r = await zerionLane(() => request(url, { headers: { authorization: 'Basic ' + btoa(apiKey + ':'), accept: 'application/json' }, timeout: 40000 }));
     if (r.status === 401) throw new UserError('Zerion Key 不对');
     if (r.status === 429) throw new UserError('Zerion 免费额度暂时用完了');
-    if (!r.ok || !Array.isArray(r.json?.data)) throw new UserError(`Zerion 返回异常（${r.status}）`);
-    for (const p of r.json.data) {
-      const a = p.attributes, f = a.fungible_info || {}, chainId = p.relationships?.chain?.data?.id || '';
-      const app = a.application_metadata?.name || a.protocol || '';
-      if (skipped(app, skip)) continue;
-      const sign = a.position_type === 'loan' ? -1 : 1;
-      const amount = sign * num(a.quantity?.float), kind = ZERION_KIND[a.position_type];
-      if (!amount) continue;
-      items.push({
-        symbol: f.symbol || '?', amount, price: a.price ?? null, usd: typeof a.value === 'number' ? sign * Math.abs(a.value) : null,
-        chain: ZERION_CHAIN[chainId] || chainId, contract: f.implementations?.find(x => x.chain_id === chainId)?.address || undefined,
-        place: kind ? [app, kind].filter(Boolean).join(' · ') : '钱包', verified: f.flags?.verified === true, src: 'full',
-      });
-    }
+    if (!r.ok || !Array.isArray(r.json?.data)) throw new UserError(`Zerion 返回异常（${[r.status, String(r.json?.errors?.[0]?.detail || '').slice(0, 90)].filter(Boolean).join('：')}）`);
+    rows.push(...r.json.data);
     const next = r.json.links?.next;
     url = typeof next === 'string' && next.startsWith('https://api.zerion.io/') ? next : null;
+  }
+  for (const p of dropReceipts(rows)) {
+    const a = p.attributes, f = a.fungible_info || {}, chainId = p.relationships?.chain?.data?.id || '';
+    const app = a.application_metadata?.name || a.protocol || '';
+    if (skipped(app, skip)) continue;
+    const sign = a.position_type === 'loan' ? -1 : 1;
+    const amount = sign * num(a.quantity?.float), kind = ZERION_KIND[a.position_type];
+    if (!amount) continue;
+    items.push({
+      symbol: f.symbol || '?', amount, price: a.price ?? null, usd: typeof a.value === 'number' ? sign * Math.abs(a.value) : null,
+      chain: ZERION_CHAIN[chainId] || chainId, contract: f.implementations?.find(x => x.chain_id === chainId)?.address || undefined,
+      place: kind ? [app, kind].filter(Boolean).join(' · ') : '钱包', verified: f.flags?.verified === true, src: 'full',
+    });
   }
   return items;
 }

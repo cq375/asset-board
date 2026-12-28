@@ -229,7 +229,7 @@ const directDex = (name, fn, address) => fn(address).catch(e => ({ items: [], po
 
 /**
  * 读取一个钱包。填了 DeBank / Zerion Key 就走完整模式（全部代币 + DeFi），依次尝试，都失败才退回基础模式。
- * reuse：半小时内的完整结果可以直接复用，节省额度。skip：用户已单独配置、不要重复计算的平台。
+ * reuse：当天读到过的完整结果可以直接复用，节省额度。skip：用户已单独配置、不要重复计算的平台。
  */
 export async function readWallet(acc, { keys = {}, reuse, skip = [] } = {}) {
   if (SIMPLE[acc.kind]) return SIMPLE[acc.kind](acc.address);

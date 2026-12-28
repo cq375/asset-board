@@ -1,17 +1,22 @@
 // 按钱包地址直接读取的去中心化合约平台：Hyperliquid、Lighter。都是公开查询，不需要密钥。
-import { postJson, request, getJson, num, pool, mk, UserError } from './util.js';
+import { postJson, request, getJson, num, sleep, mk, UserError } from './util.js';
 
 /** 合约持仓只用来展示：盈亏已经在账户权益里，仓位价值不能再加进总资产。做法来自 your-quantguy/crypto-portfolio-tracker-oss（MIT）。 */
 export const position = (src, symbol, size, notional, pnl) => ({ src, symbol, side: size < 0 ? '空' : '多', notional: Math.abs(num(notional)), pnl: num(pnl) });
 
+/** Hyperliquid 按网络地址限制每分钟的查询量，同一网络里的其他程序也算在内。被拒后等这么久再试。 */
+export const HL_WAIT = [12e3, 30e3];
 export async function hyperliquid(address) {
-  const info = body => postJson('https://api.hyperliquid.xyz/info', body);
+  const info = async body => {
+    for (let i = 0; ; i++) {
+      try { return await postJson('https://api.hyperliquid.xyz/info', body); } catch (e) { if (!e.busy || i >= HL_WAIT.length) throw e; }
+      await sleep(HL_WAIT[i]);
+    }
+  };
   const user = address.toLowerCase(), at = { chain: 'Hyperliquid' };
   const warnings = [];
-  const [mode, spot, perp, vaults, stake] = await Promise.all([
-    info({ type: 'userAbstraction', user }), info({ type: 'spotClearinghouseState', user }), info({ type: 'clearinghouseState', user }),
-    info({ type: 'userVaultEquities', user }), info({ type: 'delegatorSummary', user }),
-  ]);
+  const mode = await info({ type: 'userAbstraction', user }), spot = await info({ type: 'spotClearinghouseState', user }), perp = await info({ type: 'clearinghouseState', user });
+  const vaults = await info({ type: 'userVaultEquities', user }), stake = await info({ type: 'delegatorSummary', user });
   const items = [];
   const balances = (spot.balances || []).filter(b => num(b.total));
   const staked = num(stake?.delegated) + num(stake?.undelegated) + num(stake?.totalPendingWithdrawal);
@@ -33,8 +38,7 @@ export async function hyperliquid(address) {
   // 合约：主盘 + 第三方盘（HIP-3）。没用过合约的地址跳过，省请求。
   let states = [perp];
   if (items.length || num(perp.marginSummary?.accountValue) || perp.assetPositions?.length) {
-    const dexs = (await info({ type: 'perpDexs' })).filter(Boolean).map(d => d.name);
-    states = states.concat(await pool(dexs, 4, dex => info({ type: 'clearinghouseState', user, dex })));
+    for (const d of await info({ type: 'perpDexs' })) if (d) states.push(await info({ type: 'clearinghouseState', user, dex: d.name }));
   }
   const open = states.flatMap(s => s.assetPositions || []).map(p => p.position).filter(p => num(p?.szi));
   const positions = open.map(p => position('Hyperliquid', p.coin, num(p.szi), p.positionValue, p.unrealizedPnl));

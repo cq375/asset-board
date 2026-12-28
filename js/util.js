@@ -38,7 +38,7 @@ export async function request(url, { method = 'GET', headers, body, timeout = 20
 /** 只要成功结果；失败统一抛错。 */
 export async function getJson(url, opts) {
   const r = await request(url, opts);
-  if (r.status === 429) throw new UserError(`${new URL(url).host} 说请求太频繁，请过几分钟再刷新`);
+  if (r.status === 429) throw Object.assign(new UserError(`${new URL(url).host} 说请求太频繁，过一阵会自动再试`), { busy: true });
   if (!r.ok || r.json === null) throw new UserError(`${new URL(url).host} 返回异常（${r.status}）`);
   return r.json;
 }

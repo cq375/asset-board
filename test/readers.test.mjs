@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import { readBinance, readOkx, readBybit, readBitget, readAster, readGate } from '../js/exchanges.js';
 import { relay } from '../js/relay.js';
 import { readWallet } from '../js/chains.js';
-import { hyperliquid, lighter } from '../js/perpdex.js';
+import { hyperliquid, lighter, HL_WAIT } from '../js/perpdex.js';
 import { INDEXERS, isLocal } from '../js/indexers.js';
 import { Prices, llama, usdCny } from '../js/prices.js';
-import { fillGaps } from '../js/portfolio.js';
+import { fillGaps, pending, readOne, dueAt, emptyState, DAILY } from '../js/portfolio.js';
 
 let routes = {}, seen = [], ws = () => [];
 globalThis.fetch = async (url, opt = {}) => {
@@ -130,7 +130,7 @@ test('DeBank：借贷算净值、拆不平就按官方净值、直读平台不�
   assert.equal(total(await INDEXERS.debank.read('0xabc', 'dk', ['aster'])), 450);
 });
 const dexOff = { 'api.hyperliquid.xyz': b => ({ userAbstraction: 'disabled', spotClearinghouseState: { balances: [] }, clearinghouseState: { marginSummary: { accountValue: '0' }, assetPositions: [] }, userVaultEquities: [], delegatorSummary: {} })[b.type], 'zklighter': { __status: 400, code: 21100 } };
-test('数据服务：DeBank 失败自动换 Zerion；半小时内复用，不花额度', async () => {
+test('数据服务：DeBank 失败自动换 Zerion；当天复用，不花额度', async () => {
   const w = { kind: 'evm', address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045' }, keys = { debank: 'd', zerion: 'z' };
   reset({ ...dexOff, 'debank.com': { __status: 403 }, 'api.zerion.io': { data: [], links: {} } });
   const r = await readWallet(w, { keys }); assert.match(r.warnings[0].text, /已自动换用 Zerion/); assert.ok(r.fullAt);
@@ -229,4 +229,45 @@ test('服务器转发：整份行情先由浏览器直接拿，拿不到才走�
   await viaServer({}, async () => { assert.equal(await new Prices().of('BTC', 'okx'), 50000); assert.ok(!seen.some(x => x.method)); });
   const real = globalThis.fetch; globalThis.fetch = (u, o) => (u.startsWith('/') ? real(u, o) : Promise.reject(new Error('断网')));
   try { await viaServer(bn(), async () => { const r = await readBinance(acc, new Prices()); assert.equal(total(r), 9700); }, true); } finally { globalThis.fetch = real; }
+});
+
+test('Zerion：Solana 不要 DeFi 仓位；存款凭证只算一次；400 时说清原因', async () => {
+  const at = (type, value, addr, extra = {}) => ({ attributes: { position_type: type, value, quantity: { float: 1 }, flags: { displayable: true }, fungible_info: { symbol: 'T', implementations: [{ chain_id: 'base', address: addr }] }, ...extra }, relationships: { chain: { data: { id: 'base' } } } });
+  const receipt = { fungible_info: { implementations: [{ chain_id: 'base', address: '0xAAA' }] } };
+  reset({ 'api.zerion.io': { data: [at('wallet', 13, '0xaaa'), at('deposit', 13, '0xbbb', { receipt }), at('wallet', 5, '0xccc'), at('wallet', 9, '0xddd', { flags: { displayable: false } })], links: {} } });
+  assert.equal(total(await INDEXERS.zerion.read('0xabc', 'k', [])), 18);
+  assert.match(decodeURIComponent(seen.find(x => x.url.includes('zerion')).url), /filter\[positions\]=no_filter/);
+  reset({ 'api.zerion.io': { data: [], links: {} } }); await INDEXERS.zerion.read('vines1vzrYbzLMRdu58ou5XTby4qAqVRLmqo36NKPTg', 'k', []);
+  assert.match(decodeURIComponent(seen.find(x => x.url.includes('zerion')).url), /filter\[positions\]=only_simple/);
+  reset({ 'api.zerion.io': { __status: 400, errors: [{ detail: 'bad chain' }] } });
+  await assert.rejects(INDEXERS.zerion.read('0xabc', 'k', []), /400：bad chain/);
+});
+
+test('Hyperliquid：太频繁时等一等再试，还不行才报错，并且一次只发一个请求', async () => {
+  HL_WAIT.splice(0, 2, 1, 1); let n = 0; const ok = hl('disabled')['api.hyperliquid.xyz'];
+  reset({ 'api.hyperliquid.xyz': b => (n++ < 2 ? { __status: 429 } : ok(b)) }); assert.equal(total(await hyperliquid('0xABC')), 1620);
+  reset({ 'api.hyperliquid.xyz': { __status: 429 } }); await assert.rejects(hyperliquid('0xABC'), /太频繁/); assert.equal(seen.length, 3);
+});
+
+test('更新节奏：一天一次；没读到的 8 小时内再试 4 次，之后等第二天', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-29T01:00:00Z') });
+  const H = 3600e3, s = emptyState(), ids = () => pending(s).map(a => a.id); s.fx = { rate: 7, at: Date.now() };
+  s.wallets = [{ id: 'a', kind: 'btc', address: 'bc1a' }, { id: 'b', kind: 'btc', address: 'bc1b' }];
+  const read = id => readOne(s, { id, type: 'chain', src: s.wallets.find(w => w.id === id) }, {});
+  assert.deepEqual(ids(), ['a', 'b']);
+  s.results.a = { items: [], warnings: [], at: Date.now(), tries: 0, retryAt: null }; assert.deepEqual(ids(), ['b']); assert.deepEqual(pending(s, new Set(['a'])).map(a => a.id), ['a', 'b']);
+  reset({}); const start = Date.now(), waits = [];
+  for (let i = 0; i < 5; i++) { await read('b'); assert.ok(s.results.b.error); waits.push((dueAt(s.results.b) - Date.now()) / H); assert.deepEqual(ids(), []); if (i < 4) t.mock.timers.setTime(dueAt(s.results.b)); assert.equal(ids().includes('b'), i < 4); }
+  assert.deepEqual(waits, [0.5, 1, 2, 4, 20]); assert.ok(Date.now() - start <= 8 * H);
+  t.mock.timers.setTime(start + DAILY); assert.deepEqual(ids(), ['a']);
+  // 旧版本留下的、没读全的结果：马上补读
+  s.results.a = { items: [], warnings: [{ chain: 'Hyperliquid', text: 'x' }], at: Date.now() }; assert.deepEqual(ids(), ['a']);
+});
+
+test('没读到的隔一阵再试时，当天已读到的 Zerion 结果直接复用', async () => {
+  const s = emptyState(); s.settings.zerion = 'z'; const src = { id: 'w', kind: 'evm', address: '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045' }; s.wallets = [src]; const acc = { id: 'w', type: 'chain', src };
+  reset({ ...dexOff, 'api.hyperliquid.xyz': { __status: 429 }, 'api.zerion.io': { data: [], links: {} } }); await readOne(s, acc, {});
+  assert.ok(s.results.w.retryAt); assert.equal(s.results.w.tries, 1);
+  reset({ ...dexOff, 'api.zerion.io': { data: [], links: {} } }); await readOne(s, acc, {});
+  assert.equal(s.results.w.retryAt, null); assert.equal(s.results.w.warnings.length, 0); assert.ok(!seen.some(x => x.url.includes('zerion')));
 });
