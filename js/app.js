@@ -1,0 +1,376 @@
+// 界面与流程。数据读取见 exchanges.js / chains.js，计算见 portfolio.js，加密见 vault.js。
+import { h, uid, fmtMoney, fmtPrice, fmtAmount, fmtPct, ago, UserError } from './util.js';
+import * as vault from './vault.js';
+import { EXCHANGES, NotReadOnly } from './exchanges.js';
+import { detectAddress, KIND_NAME } from './chains.js';
+import { emptyState, refresh, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
+import { Prices } from './prices.js';
+import { lineChart } from './chart.js';
+import { demoState } from './demo.js';
+
+const app = document.getElementById('app');
+const REFRESH_EVERY = 5 * 60e3;
+let S = null;          // 解锁后的全部数据（只在内存里）
+let K = null;          // 解锁后的钥匙（不可导出）
+let demo = false;
+let busy = null;       // 刷新进度 { done, all }
+let lastRefresh = 0, lastTouch = Date.now();
+const ui = { type: 'all', range: 30, open: new Set() };
+
+// ==================== 基础 ====================
+let toastTimer;
+function toast(text) {
+  const t = document.getElementById('toast');
+  t.textContent = text; t.classList.add('on');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 4000);
+}
+let saving = Promise.resolve();
+function save() {
+  if (demo || !K) return saving;
+  const k = K, data = S;
+  saving = saving.then(async () => {
+    const text = await vault.seal(k, data);
+    if (K !== k) return;
+    localStorage.setItem(vault.STORE_KEY, text);
+  }).catch(() => toast('保存失败：浏览器存储空间不足，或处于无痕模式'));
+  return saving;
+}
+function lock() {
+  S = null; K = null; demo = false; busy = null; ui.open.clear();
+  document.querySelector('dialog')?.remove();
+  gate();
+}
+const cur = () => (S.settings.cur === 'CNY' && S.fx ? { code: 'CNY', sign: '¥', rate: S.fx.rate } : { code: 'USD', sign: '$', rate: 1 });
+const money = (usd, o) => (S.settings.masked ? '••••' : fmtMoney(usd, cur(), o));
+const amount = n => (S.settings.masked ? '••••' : fmtAmount(n));
+
+const btn = (text, onclick, className = '', extra = {}) => h('button', { type: 'button', className, onclick, ...extra }, text);
+function field(label, input, hint) { return h('label', { className: 'field' }, h('span', {}, label), input, hint && h('small', {}, hint)); }
+const textInput = (props = {}) => h('input', { type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', ...props });
+const secretInput = () => textInput({ type: 'password', autocomplete: 'new-password', required: true });
+
+/** 表单：提交时锁按钮、统一显示错误。 */
+function form(kids, submitText, onsubmit) {
+  const err = h('p', { className: 'err', role: 'alert', hidden: true });
+  const go = h('button', { type: 'submit', className: 'primary' }, submitText);
+  const extra = h('div', { className: 'extra' });
+  const f = h('form', {}, kids, err, h('div', { className: 'actions' }, go, extra));
+  f.addEventListener('submit', async e => {
+    e.preventDefault(); if (go.disabled) return;
+    err.hidden = true; extra.replaceChildren(); go.disabled = true; const old = go.textContent; go.textContent = '请稍等…';
+    try { await onsubmit({ extra }); } catch (x) {
+      if (!(x instanceof UserError) && x.message !== '密码不对' && !/备份文件/.test(x.message)) console.error(x.name); // 不输出细节，避免泄露
+      err.textContent = x.message || '出错了'; err.hidden = false;
+    } finally { go.disabled = false; go.textContent = old; }
+  });
+  return f;
+}
+
+// ==================== 进门：设密码 / 解锁 ====================
+function gate(mode) {
+  const saved = localStorage.getItem(vault.STORE_KEY);
+  mode ||= saved ? 'unlock' : 'setup';
+  const pw = h('input', { type: 'password', required: true, autocomplete: mode === 'setup' ? 'new-password' : 'current-password' });
+  let body;
+  if (mode === 'setup') {
+    const pw2 = h('input', { type: 'password', required: true, autocomplete: 'new-password' });
+    body = [
+      h('p', {}, '先设一个密码。你的只读密钥、钱包地址和资产记录都会用它加密，只存在这台设备的浏览器里。'),
+      form([field('密码', pw, '至少 10 位，不要和其他网站相同'), field('再输一遍', pw2), h('p', { className: 'note' }, '密码忘了没有任何人能找回，只能清空重来。请先记在安全的地方。')], '开始使用', async () => {
+        if (pw.value.length < 10) throw new UserError('密码至少要 10 位');
+        if (pw.value !== pw2.value) throw new UserError('两次输入的密码不一样');
+        K = await vault.newKey(pw.value); S = emptyState(); await save();
+        navigator.storage?.persist?.();
+        enter(); settings('exchanges');
+      }),
+      h('div', { className: 'links' }, btn('先看看演示效果', () => { demo = true; S = demoState(); enter(); }, 'link'), btn('我有备份文件', () => gate('import'), 'link')),
+    ];
+  } else if (mode === 'import') {
+    const file = h('input', { type: 'file', accept: '.json,application/json', required: true });
+    body = [
+      h('p', {}, saved ? '恢复备份会覆盖这台设备上现有的看板数据。' : '选择从其他设备导出的备份文件，再输入当时的密码。'),
+      form([field('备份文件', file), field('备份时的密码', pw)], '恢复', async () => {
+        const text = await file.files[0].text(); const r = await vault.open(text, pw.value);
+        K = r.k; S = { ...emptyState(), ...r.data }; await save(); enter();
+      }),
+      h('div', { className: 'links' }, btn('返回', () => gate(), 'link')),
+    ];
+  } else {
+    body = [
+      form([field('密码', pw)], '解锁', async () => {
+        const r = await vault.open(localStorage.getItem(vault.STORE_KEY), pw.value);
+        K = r.k; S = { ...emptyState(), ...r.data }; enter();
+      }),
+      h('div', { className: 'links' }, btn('忘记密码', () => {
+        if (confirm('密码无法找回，只能清空这台设备上的看板数据，然后重新添加密钥和钱包。\n\n确定清空吗？（不会影响你的真实资产）')) { localStorage.removeItem(vault.STORE_KEY); gate(); }
+      }, 'link'), btn('用备份文件恢复', () => gate('import'), 'link')),
+    ];
+  }
+  app.replaceChildren(h('main', { className: 'gate' }, h('h1', {}, '资产看板'), body));
+  app.querySelector('input')?.focus();
+}
+
+function enter() {
+  lastTouch = Date.now(); render();
+  if (!demo && accounts(S).length) doRefresh();
+}
+
+// ==================== 刷新 ====================
+async function doRefresh({ force = false, only } = {}) {
+  if (demo) return toast('这是演示数据，不会真的去读取');
+  if (busy || !accounts(S).length) return;
+  const s = S, all = only ? 1 : accounts(s).length;
+  busy = { done: 0, all }; lastRefresh = Date.now(); render();
+  try { await refresh(s, { force, only, onStep: () => { if (S === s && busy) { busy.done++; render(); } } }); } finally {
+    if (S === s) { busy = null; await save(); render(); } else busy = null;
+  }
+}
+setInterval(() => {
+  if (!S || demo) return;
+  const m = S.settings.lockMin;
+  if (m && Date.now() - lastTouch > m * 60e3) return lock();
+  if (!document.hidden && !document.querySelector('dialog') && Date.now() - lastRefresh > REFRESH_EVERY) doRefresh();
+}, 20e3);
+for (const ev of ['pointerdown', 'keydown', 'scroll']) addEventListener(ev, () => { lastTouch = Date.now(); }, { passive: true, capture: true });
+// 另一个标签页改了数据：同步过来，免得互相覆盖
+addEventListener('storage', async e => {
+  if (e.key !== vault.STORE_KEY || !K || demo) return;
+  if (!e.newValue) return lock();
+  try { S = { ...emptyState(), ...await vault.openWith(e.newValue, K) }; busy = null; render(); } catch { lock(); }
+});
+
+// ==================== 主界面 ====================
+function render() {
+  if (!S) return;
+  const keep = document.activeElement?.dataset?.k;
+  const sum = summarize(S), empty = !sum.accounts.length;
+  app.replaceChildren(header(), h('main', {}, demo && h('p', { className: 'banner' }, '这是演示数据，全部是编的。', btn('退出演示', lock, 'link')),
+    empty ? welcome() : [hero(sum), trend(), h('div', { className: 'two' }, where(sum), makeup(sum)), holdings()]));
+  if (keep) app.querySelector(`[data-k="${CSS.escape(keep)}"]`)?.focus({ preventScroll: true });
+}
+
+function header() {
+  const st = S.settings;
+  return h('header', {}, h('h1', {}, '资产看板'), h('nav', {},
+    btn(st.masked ? '显示金额' : '隐藏金额', () => { st.masked = !st.masked; save(); render(); }, '', { 'data-k': 'mask' }),
+    btn(cur().code === 'CNY' ? '换成美元' : '换成人民币', () => {
+      if (cur().code === 'USD' && !S.fx) return toast('还没拿到汇率，刷新一次再试');
+      st.cur = cur().code === 'CNY' ? 'USD' : 'CNY'; save(); render();
+    }, '', { 'data-k': 'cur' }),
+    btn('设置', () => settings(), '', { 'data-k': 'set' }),
+    btn('锁定', lock, '', { 'data-k': 'lock' })));
+}
+
+function welcome() {
+  return h('section', { className: 'welcome' }, h('h2', {}, '还没有添加资产'),
+    h('p', {}, '添加交易所的只读密钥，或者粘贴钱包地址，这里就会显示总资产。'),
+    h('div', { className: 'actions' }, btn('添加交易所', () => settings('exchanges'), 'primary'), btn('添加钱包', () => settings('wallets'))));
+}
+
+function hero(sum) {
+  const failed = sum.accounts.filter(a => a.error), waiting = sum.accounts.filter(a => !a.loaded && !a.error);
+  const times = sum.accounts.filter(a => a.at).map(a => a.at);
+  const delta = (days, name) => {
+    const c = change(S, sum, days);
+    if (!c) return h('div', { className: 'delta' }, h('span', {}, name), h('b', { className: 'muted' }, '记录还不够'));
+    const dir = c.diff > 0 ? 'up' : c.diff < 0 ? 'down' : '';
+    return h('div', { className: 'delta' }, h('span', {}, name), h('b', { className: dir }, `${c.diff > 0 ? '▲' : c.diff < 0 ? '▼' : ''} ${money(c.diff, { sign: true, compact: true })}（${fmtPct(c.ratio, true)}）`));
+  };
+  return h('section', { className: 'hero' },
+    h('div', {}, h('p', { className: 'label' }, '总资产'), h('p', { className: 'big' }, times.length ? money(sum.total) : '读取中…'),
+      failed.length > 0 && h('p', { className: 'warn' }, `⚠ ${failed.length} 个账户这次没读到，${failed.some(a => a.loaded) ? '总额里用的是它们上次的数据' : '总额不包含它们'}`),
+      waiting.length > 0 && !busy && h('p', { className: 'warn' }, `⚠ ${waiting.length} 个账户还没读取，点“刷新”`)),
+    h('div', { className: 'deltas' }, delta(1, '约 1 天变化'), delta(7, '约 7 天变化'), delta(30, '约 30 天变化')),
+    h('div', { className: 'fresh' }, btn(busy ? `刷新中 ${busy.done}/${busy.all}` : '刷新', () => doRefresh({ force: true }), 'primary', { disabled: !!busy, 'data-k': 'refresh' }),
+      times.length > 0 && h('small', {}, ago(Math.max(...times)) + '更新')));
+}
+
+function trend() {
+  const c = cur(), since = ui.range ? Date.now() - ui.range * 86400e3 : 0;
+  const pts = S.history.filter(x => x.t >= since).map(x => ({ t: x.t, v: snapTotal(x) * c.rate }));
+  const raw = { ...c, rate: 1 }, show = (v, o) => (S.settings.masked ? '••••' : fmtMoney(v, raw, o));
+  const ranges = [[7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '全部']];
+  return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '总资产走势'),
+    h('div', { className: 'seg', role: 'group', 'aria-label': '时间范围' }, ranges.map(([d, t]) => btn(t, () => { ui.range = d; render(); }, '', { 'aria-pressed': String(ui.range === d), 'data-k': 'r' + d })))),
+    pts.length < 2 ? h('p', { className: 'empty' }, '已经开始记录。每次打开看板都会记一笔，攒够两笔后这里会出现走势线。') : [
+      lineChart({ points: pts, fmtAxis: v => show(v, { compact: true }), fmtValue: v => show(v), label: `总资产走势，共 ${pts.length} 个记录点，左右方向键可以逐个查看` }),
+      h('details', { className: 'table-twin' }, h('summary', {}, '用表格看'), h('div', { className: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, '时间'), h('th', { className: 'n' }, '总资产'))),
+        h('tbody', {}, pts.toReversed().slice(0, 200).map(p => h('tr', {}, h('td', {}, new Date(p.t).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })), h('td', { className: 'n' }, show(p.v)))))))),
+      h('p', { className: 'note' }, '走势包含充值、提现和新添加账户带来的变化，不等于盈亏。')]);
+}
+
+function where(sum) {
+  const max = Math.max(...sum.accounts.map(a => a.usd), 1);
+  return h('section', {}, h('h2', {}, '钱放在哪'), h('ul', { className: 'accs' }, sum.accounts.toSorted((a, b) => b.usd - a.usd).map(a =>
+    h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, a.label, a.sub !== a.label && h('small', {}, a.sub)),
+      h('span', { className: 'val' }, a.loaded ? money(a.usd) : a.error ? '没读到' : '等待中', a.loaded && sum.total > 0 && h('small', {}, fmtPct(a.usd / sum.total)))),
+      h('div', { className: 'bar' }, h('i', { style: { width: Math.max(0, a.usd / max * 100) + '%' } })),
+      a.error && h('p', { className: 'warn' }, `⚠ ${a.error}${a.loaded ? `。显示的是${ago(a.at)}的数据` : ''}`),
+      a.warnings.length > 0 && h('details', { className: 'soft' }, h('summary', {}, `${a.warnings.length} 条提醒`), h('ul', {}, a.warnings.map(w => h('li', {}, w.text))))))));
+}
+
+function makeup(sum) {
+  const list = GROUPS.map(([id, name]) => ({ id, name, usd: sum.groups[id] })).filter(g => Math.abs(g.usd) >= 0.01);
+  const pos = list.filter(g => g.usd > 0), base = pos.reduce((t, g) => t + g.usd, 0) || 1;
+  return h('section', {}, h('h2', {}, '都是什么币'),
+    h('div', { className: 'split', role: 'img', 'aria-label': pos.map(g => `${g.name} ${fmtPct(g.usd / base)}`).join('，') },
+      pos.map(g => h('i', { className: 'c-' + g.id, title: `${g.name} ${money(g.usd)} ${fmtPct(g.usd / base)}`, style: { 'flex-grow': String(g.usd / base) } }))),
+    h('ul', { className: 'legend' }, list.map(g => h('li', {}, h('i', { className: 'c-' + g.id }), h('span', {}, g.name), h('b', {}, money(g.usd)), h('small', {}, g.usd > 0 ? fmtPct(g.usd / base) : '负债')))),
+    h('p', { className: 'note' }, 'stETH 这类质押凭证算在 ETH 里，WBTC、cbBTC 算在 BTC 里。'));
+}
+
+function holdings() {
+  const sum = summarize(S, { type: ui.type }), st = S.settings;
+  const types = [['all', '全部'], ['cex', '交易所'], ['chain', '链上'], ['manual', '手动']];
+  const small = a => Math.abs(a.usd) < 1;
+  const list = st.hideSmall ? sum.assets.filter(a => !small(a)) : sum.assets, hidden = sum.assets.length - list.length;
+  const row = a => {
+    const open = ui.open.has(a.key);
+    const toggle = () => { open ? ui.open.delete(a.key) : ui.open.add(a.key); render(); };
+    return [h('tr', { className: 'asset', onclick: e => { if (!e.target.closest('button')) toggle(); } },
+      h('td', {}, h('button', { type: 'button', className: 'coin', 'aria-expanded': String(open), 'data-k': 'a' + a.key, onclick: toggle }, h('b', {}, a.symbol), a.unverified && h('small', {}, `未验证 ${a.contract ? short(a.contract) : ''}`))),
+      h('td', { className: 'n wide' }, fmtPrice(a.price, cur())), h('td', { className: 'n' }, amount(a.amount)),
+      h('td', { className: 'n strong' }, a.priced ? money(a.usd) : '没有价格'), h('td', { className: 'n wide' }, sum.shown > 0 && a.priced ? fmtPct(a.usd / sum.shown) : '—')),
+    open && h('tr', { className: 'parts' }, h('td', { colspan: '5' }, h('ul', {}, a.parts.map(p => h('li', {}, h('span', {}, `${p.account} · ${p.place}`), h('span', { className: 'n' }, `${amount(p.amount)} ${p.symbol}`), h('span', { className: 'n' }, p.usd === null ? '—' : money(p.usd))))),
+      h('div', { className: 'actions' }, a.contract && btn('复制合约地址', () => navigator.clipboard.writeText(a.contract).then(() => toast('已复制'), () => toast('复制失败')), 'link'),
+        btn(a.unverified ? '这是垃圾币，不计入总额' : '不计入总额', () => { S.ignored.push(a.key); ui.open.delete(a.key); save(); render(); }, 'link'))))];
+  };
+  return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '持仓明细'),
+    h('div', { className: 'seg', role: 'group', 'aria-label': '筛选来源' }, types.map(([id, t]) => btn(t, () => { ui.type = id; render(); }, '', { 'aria-pressed': String(ui.type === id), 'data-k': 't' + id }))),
+    h('label', { className: 'check' }, h('input', { type: 'checkbox', checked: st.hideSmall, 'data-k': 'small', onchange: e => { st.hideSmall = e.target.checked; save(); render(); } }), '隐藏 1 美元以下')),
+    list.length ? h('table', { className: 'assets' }, h('thead', {}, h('tr', {}, h('th', {}, '币种'), h('th', { className: 'n wide' }, '价格'), h('th', { className: 'n' }, '数量'), h('th', { className: 'n' }, '价值'), h('th', { className: 'n wide' }, '占比'))),
+      h('tbody', {}, list.map(row))) : h('p', { className: 'empty' }, '这里没有资产。'),
+    hidden > 0 && h('p', { className: 'note' }, `还有 ${hidden} 个小额或没有价格的币没显示。`),
+    S.ignored.length > 0 && h('p', { className: 'note' }, '不计入总额：', S.ignored.map(k => btn(`${k.split('|')[0]} 恢复`, () => { S.ignored = S.ignored.filter(x => x !== k); save(); render(); }, 'link'))));
+}
+
+// ==================== 设置 ====================
+const TABS = [['exchanges', '交易所'], ['wallets', '钱包'], ['manual', '手动资产'], ['safety', '备份与安全']];
+function settings(tab = 'exchanges') {
+  if (demo) return toast('演示模式不能改设置，请先退出演示');
+  document.querySelector('dialog')?.remove();
+  const body = h('div', { className: 'body' });
+  const nav = h('div', { className: 'seg', role: 'group', 'aria-label': '设置分类' });
+  const dlg = h('dialog', { 'aria-label': '设置' }, h('div', { className: 'head' }, h('h2', {}, '设置'), btn('完成', () => dlg.close())), nav, body);
+  dlg.addEventListener('close', () => { dlg.remove(); render(); });
+  const go = id => {
+    nav.replaceChildren(...TABS.map(([t, name]) => btn(name, () => go(t), '', { 'aria-pressed': String(t === id) })));
+    body.replaceChildren(...[{ exchanges: tabExchanges, wallets: tabWallets, manual: tabManual, safety: tabSafety }[id](() => go(id), dlg)].flat(Infinity).filter(Boolean));
+  };
+  document.body.append(dlg); go(tab); dlg.showModal();
+}
+const listOf = (rows, none) => (rows.length ? h('ul', { className: 'items' }, rows) : h('p', { className: 'empty' }, none));
+function itemRow(title, sub, name, onDelete) {
+  return h('li', {}, h('span', {}, h('b', {}, title), h('small', {}, sub)), btn('删除', () => { if (confirm(`从看板里删除“${name}”？\n\n不会影响你的真实资产。`)) onDelete(); }, 'danger'));
+}
+const drop = (list, id, redraw) => () => { S[list] = S[list].filter(x => x.id !== id); delete S.results[id]; save(); redraw(); };
+/** 试读一次；成功后连同结果一起保存。 */
+async function tryRead(type, src) {
+  const r = await readAccount({ id: src.id, type, src }, S, new Prices(), { force: true });
+  return { ...r, at: Date.now() };
+}
+
+function tabExchanges(redraw) {
+  const ex = h('select', {}, Object.entries(EXCHANGES).map(([id, x]) => h('option', { value: id }, x.name)));
+  const spot = h('div', {});
+  const draw = () => {
+    const X = EXCHANGES[ex.value], label = textInput({ maxlength: '20', placeholder: X.name }), key = textInput({ required: true }), secret = secretInput(), pass = X.pass ? secretInput() : null;
+    const needConfirm = ex.value === 'binance' || ex.value === 'bitget', ok = h('input', { type: 'checkbox', required: true });
+    spot.replaceChildren(h('p', { className: 'note' }, X.guide), X.gap ? h('p', { className: 'note' }, X.gap) : '', form([
+      field('备注名（可不填）', label), field('API Key', key), field('Secret Key', secret), pass && field('Passphrase', pass, '创建密钥时你自己设的那个，不是登录密码'),
+      needConfirm && h('label', { className: 'check' }, ok, '我确认这个密钥只勾了读取权限（这家的权限网页查不到，只能靠你确认）'),
+    ], '测试并保存', async ({ extra }) => {
+      const src = { id: uid(), ex: ex.value, label: label.value.trim(), key: key.value.trim(), secret: secret.value.trim(), ...(pass && { pass: pass.value }) };
+      if (S.exchanges.some(x => x.key === src.key)) throw new UserError('这个密钥已经添加过了');
+      const commit = result => { S.exchanges.push(src); if (result) S.results[src.id] = result; record(S); save(); redraw(); render(); };
+      let r;
+      try { r = await tryRead('cex', src); } catch (e) {
+        if (!(e instanceof NotReadOnly)) extra.append(btn('先保存，以后再读', () => { commit(); toast('已保存，还没有读到数据'); }));
+        throw e;
+      }
+      commit(r); toast(`${src.label || X.name} 已添加`);
+    }));
+  };
+  ex.addEventListener('change', draw); draw();
+  return [listOf(S.exchanges.map(x => itemRow(x.label || EXCHANGES[x.ex].name, `${EXCHANGES[x.ex].name}，密钥尾号 ${x.key.slice(-4)}`, x.label || EXCHANGES[x.ex].name, drop('exchanges', x.id, redraw))), '还没有添加交易所。'),
+    h('h3', {}, '添加交易所'), field('交易所', ex), spot];
+}
+
+/** 看起来像私钥或助记词就拦下。 */
+function looksSecret(line) {
+  return /^(0x)?[0-9a-fA-F]{64}$/.test(line) || /^[1-9A-HJ-NP-Za-km-z]{80,90}$/.test(line) || /^([a-z]{3,8}\s+){11,23}[a-z]{3,8}$/.test(line) || /^[5KL][1-9A-HJ-NP-Za-km-z]{50,51}$/.test(line);
+}
+function tabWallets(redraw) {
+  const box = h('textarea', { rows: '4', required: true, spellcheck: 'false', autocapitalize: 'off', placeholder: '0x1234… 主钱包\n每行一个，地址后面空一格可以写备注' });
+  const zk = secretInput();
+  return [
+    listOf(S.wallets.map(x => itemRow(x.label || short(x.address), `${KIND_NAME[x.kind]}，${short(x.address)}`, x.label || short(x.address), drop('wallets', x.id, redraw))), '还没有添加钱包。'),
+    h('h3', {}, '添加钱包'), h('p', { className: 'note' }, '只填公开地址，自动识别 EVM（以太坊、BNB Chain、Base、Arbitrum 等）、Solana、Bitcoin、Tron。EVM 地址会顺带读取 Hyperliquid。'),
+    form([field('钱包地址', box)], '添加', async () => {
+      const lines = box.value.split('\n').map(l => l.trim()).filter(Boolean), add = [];
+      if (lines.some(looksSecret) || looksSecret(lines.join(' '))) { box.value = ''; throw new UserError('这看起来像私钥或助记词，已经清空，没有保存。看板只需要公开地址，私钥和助记词不要填进任何网页'); }
+      for (const l of lines) {
+        const [address, ...rest] = l.split(/\s+/), kind = detectAddress(address);
+        if (!kind) throw new UserError(`认不出这个地址：${short(address)}`);
+        const same = x => (kind === 'evm' ? x.address.toLowerCase() === address.toLowerCase() : x.address === address);
+        if (![...S.wallets, ...add].some(same)) add.push({ id: uid(), kind, address, label: rest.join(' ').slice(0, 20) });
+      }
+      if (!add.length) throw new UserError('这些地址都已经添加过了');
+      S.wallets.push(...add); save(); redraw(); toast(`已添加 ${add.length} 个钱包，正在读取`); doRefresh();
+    }),
+    h('h3', {}, '读取全部代币和 DeFi（推荐）'),
+    h('p', { className: 'note' }, '不填的话，EVM 链只能认出几十种主流币，看不到质押、借贷、流动性仓位。填一个免费的 Zerion Key 就能补全。去 ', h('a', { href: 'https://dashboard.zerion.io', target: '_blank', rel: 'noopener noreferrer' }, 'dashboard.zerion.io'), ' 注册后创建。填了之后，Zerion 能看到你查询了哪些地址。'),
+    S.settings.zerion ? h('ul', { className: 'items' }, itemRow('Zerion 已启用', `尾号 ${S.settings.zerion.slice(-4)}`, 'Zerion Key', () => { S.settings.zerion = ''; save(); redraw(); })) :
+      form([field('Zerion API Key', zk)], '启用', async () => {
+        const key = zk.value.trim(); if (!/^[\x21-\x7e]+$/.test(key)) throw new UserError('Key 里有不该出现的字符，请重新复制');
+        const { zerion } = await import('./chains.js');
+        await zerion(S.wallets.find(w => w.kind === 'evm' || w.kind === 'solana')?.address || '0x0000000000000000000000000000000000000001', key);
+        S.settings.zerion = key; save(); redraw(); toast('Zerion 已启用，正在重新读取'); doRefresh({ force: true });
+      }),
+  ];
+}
+
+function tabManual(redraw) {
+  const mode = h('select', {}, h('option', { value: 'coin' }, '币（价格自动更新）'), h('option', { value: 'USD' }, '美元金额'), h('option', { value: 'CNY' }, '人民币金额'));
+  const name = textInput({ required: true, maxlength: '20', placeholder: '例如：币安定期理财' }), sym = textInput({ maxlength: '15', placeholder: 'USDT' }), amt = textInput({ inputmode: 'decimal', required: true });
+  const symField = field('币种代号', sym);
+  mode.addEventListener('change', () => { symField.hidden = mode.value !== 'coin'; });
+  const desc = m => `${fmtAmount(m.amount)} ${m.mode === 'coin' ? m.symbol : m.cur === 'CNY' ? '人民币' : '美元'}`;
+  return [listOf(S.manual.map(m => itemRow(m.name, desc(m), m.name, () => { S.manual = S.manual.filter(x => x.id !== m.id); save(); redraw(); doRefresh({ only: 'manual' }); })), '还没有手动资产。'),
+    h('h3', {}, '添加手动资产'), h('p', { className: 'note' }, '用来补上自动读不到的钱，比如定期理财、别人欠你的、银行卡余额。欠款可以填负数。'),
+    form([field('名称', name), field('类型', mode), symField, field('数量', amt)], '添加', async () => {
+      const n = Number(amt.value.replace(/[,，\s]/g, '')), coin = mode.value === 'coin', symbol = sym.value.trim().toUpperCase();
+      if (!Number.isFinite(n) || n === 0) throw new UserError('数量要填数字');
+      if (coin && !symbol) throw new UserError('请填币种代号，例如 BTC');
+      if (coin && await new Prices().of(symbol) === null) throw new UserError(`查不到 ${symbol} 的价格，请改用“美元金额”`);
+      S.manual.push({ id: uid(), name: name.value.trim(), amount: n, ...(coin ? { mode: 'coin', symbol } : { mode: 'cash', cur: mode.value }) });
+      save(); redraw(); toast('已添加'); doRefresh({ only: 'manual' });
+    })];
+}
+
+function tabSafety(redraw, dlg) {
+  const p0 = h('input', { type: 'password', required: true, autocomplete: 'current-password' }), p1 = h('input', { type: 'password', required: true, autocomplete: 'new-password' }), p2 = h('input', { type: 'password', required: true, autocomplete: 'new-password' });
+  const lockSel = h('select', { onchange: e => { S.settings.lockMin = Number(e.target.value); save(); } }, [[5, '5 分钟'], [15, '15 分钟'], [60, '1 小时'], [0, '不自动锁定']].map(([v, t]) => h('option', { value: String(v), selected: S.settings.lockMin === v }, t)));
+  return [
+    h('h3', {}, '备份'), h('p', { className: 'note' }, '备份文件是加密的，要用你的密码才能打开。换手机、换浏览器，或者清理浏览器数据之前，先导出一份。'),
+    h('div', { className: 'actions' }, btn('导出备份', async () => {
+      await save(); const url = URL.createObjectURL(new Blob([await vault.seal(K, S)], { type: 'application/json' }));
+      h('a', { href: url, download: `资产看板备份-${new Date().toLocaleDateString('sv')}.json` }).click(); setTimeout(() => URL.revokeObjectURL(url), 10e3);
+    }, 'primary'), btn('从备份恢复', () => { dlg.close(); lock(); gate('import'); })),
+    h('h3', {}, '没有操作多久后自动锁定'), field('时间', lockSel),
+    h('h3', {}, '更换密码'), form([field('现在的密码', p0), field('新密码', p1, '至少 10 位'), field('再输一遍', p2)], '更换', async () => {
+      await save(); await vault.open(localStorage.getItem(vault.STORE_KEY), p0.value);
+      if (p1.value.length < 10) throw new UserError('新密码至少要 10 位');
+      if (p1.value !== p2.value) throw new UserError('两次输入的新密码不一样');
+      K = await vault.newKey(p1.value); await save(); redraw(); toast('密码已更换，旧备份仍然要用旧密码打开');
+    }),
+    h('h3', {}, '清理'), h('div', { className: 'actions' },
+      btn('清空走势记录', () => { if (confirm('清空所有历史走势？账户和密钥会保留。')) { S.history = []; record(S); save(); toast('走势记录已清空'); } }, 'danger'),
+      btn('清空全部数据', () => { if (confirm('删除这台设备上的所有密钥、地址和记录？\n\n没有备份的话无法恢复。不会影响你的真实资产。')) { K = null; localStorage.removeItem(vault.STORE_KEY); dlg.close(); lock(); } }, 'danger')),
+  ];
+}
+
+// ==================== 启动 ====================
+if (window.top !== window.self) app.textContent = '为了安全，资产看板不能嵌在别的网页里打开。';
+else if (!globalThis.crypto?.subtle) app.textContent = '这个打开方式不支持加密。请用 https 网址，或者双击“启动看板.command”打开。';
+else gate();
