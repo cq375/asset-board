@@ -152,7 +152,7 @@ function render() {
   const keep = document.activeElement?.dataset?.k;
   const sum = summarize(S), empty = !sum.accounts.length;
   app.replaceChildren(header(), h('main', {}, demo && h('p', { className: 'banner' }, '这是演示数据，全部是编的。', btn('退出演示', lock, 'link')),
-    empty ? welcome() : [hero(sum), trend(), h('div', { className: 'two' }, where(sum), makeup(sum)), health(sum), perps(sum), holdings(sum)]),
+    empty ? welcome() : [hero(sum), where(sum), trend(), health(sum), perps(sum), holdings(sum)]),
     h('footer', {}, '数据只存在这台设备上。', h('a', { href: REPO + '#致谢与来源', target: '_blank', rel: 'noopener noreferrer' }, '开源代码与致谢')));
   if (keep) app.querySelector(`[data-k="${CSS.escape(keep)}"]`)?.focus({ preventScroll: true });
 }
@@ -178,8 +178,8 @@ function welcome() {
 function hero(sum) {
   const failed = sum.accounts.filter(a => a.error), waiting = sum.accounts.filter(a => !a.loaded && !a.error);
   const times = sum.accounts.filter(a => a.at).map(a => a.at);
-  const delta = (days, name) => {
-    const c = change(S, sum, days);
+  const changes = [[1, '约 1 天变化'], [7, '约 7 天变化'], [30, '约 30 天变化']].map(([days, name]) => [change(S, sum, days), name]);
+  const delta = ([c, name]) => {
     if (!c) return h('div', { className: 'delta' }, h('span', {}, name), h('b', { className: 'muted' }, '记录还不够'));
     const dir = c.diff > 0 ? 'up' : c.diff < 0 ? 'down' : '';
     return h('div', { className: 'delta' }, h('span', {}, name), h('b', { className: dir }, `${c.diff > 0 ? '▲' : c.diff < 0 ? '▼' : ''} ${money(c.diff, { sign: true, compact: true })}（${fmtPct(c.ratio, true)}）`));
@@ -188,7 +188,7 @@ function hero(sum) {
     h('div', {}, h('p', { className: 'label' }, '总资产'), h('p', { className: 'big' }, times.length ? money(sum.total) : '读取中…'),
       failed.length > 0 && h('p', { className: 'warn' }, `⚠ ${failed.length} 个账户这次没读到，${failed.some(a => a.loaded) ? '总额里用的是它们上次的数据' : '总额不包含它们'}`),
       waiting.length > 0 && !busy && h('p', { className: 'warn' }, `⚠ ${waiting.length} 个账户还没读取，点“刷新”`)),
-    h('div', { className: 'deltas' }, delta(1, '约 1 天变化'), delta(7, '约 7 天变化'), delta(30, '约 30 天变化')),
+    changes.some(([c]) => c) && h('div', { className: 'deltas' }, changes.map(delta)),
     h('div', { className: 'fresh' }, btn(busy ? `刷新中 ${busy.done}/${busy.all}` : '刷新', () => doRefresh({ force: true }), 'primary', { disabled: !!busy, 'data-k': 'refresh' }),
       times.length > 0 && h('small', {}, ago(Math.max(...times)) + '更新')));
 }
@@ -197,11 +197,14 @@ function trend() {
   const c = cur(), since = ui.range ? Date.now() - ui.range * 86400e3 : 0;
   const pts = S.history.filter(x => x.t >= since).map(x => ({ t: x.t, v: snapTotal(x) * c.rate }));
   const raw = { ...c, rate: 1 }, show = (v, o) => (S.settings.masked ? '••••' : fmtMoney(v, raw, o));
+  if (!S.history.length || S.history.at(-1).t - S.history[0].t < 20 * 3600e3) {
+    return h('section', {}, h('h2', {}, '总资产走势'), h('p', { className: 'note' }, '刚开始记录。每次打开看板都会记一笔，记满一天后，这里会画出走势线，上面也会显示涨跌。'));
+  }
   const ranges = [[7, '7 天'], [30, '30 天'], [90, '90 天'], [0, '全部']];
   return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '总资产走势'),
     h('div', { className: 'seg', role: 'group', 'aria-label': '时间范围' }, ranges.map(([d, t]) => btn(t, () => { ui.range = d; render(); }, '', { 'aria-pressed': String(ui.range === d), 'data-k': 'r' + d })))),
-    pts.length < 2 ? h('p', { className: 'empty' }, '已经开始记录。每次打开看板都会记一笔，攒够两笔后这里会出现走势线。') : [
-      lineChart({ points: pts, fmtAxis: v => show(v, { compact: true }), fmtValue: v => show(v), label: `总资产走势，共 ${pts.length} 个记录点，左右方向键可以逐个查看` }),
+    pts.length < 2 ? h('p', { className: 'empty' }, '这段时间里的记录还不够画线。') : [
+      lineChart({ points: pts, fmtAxis: (v, step) => show(v, { compact: true, step }), fmtValue: v => show(v), label: `总资产走势，共 ${pts.length} 个记录点，左右方向键可以逐个查看` }),
       h('details', { className: 'table-twin' }, h('summary', {}, '用表格看'), h('div', { className: 'scroll' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, '时间'), h('th', { className: 'n' }, '总资产'))),
         h('tbody', {}, pts.toReversed().slice(0, 200).map(p => h('tr', {}, h('td', {}, new Date(p.t).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short' })), h('td', { className: 'n' }, show(p.v)))))))),
       h('p', { className: 'note' }, '走势包含充值、提现和新添加账户带来的变化，不等于盈亏。')]);
@@ -210,24 +213,59 @@ function trend() {
 const seg = (label, opts, now, pick, k) => h('div', { className: 'seg', role: 'group', 'aria-label': label }, opts.map(([id, t]) => btn(t, () => { pick(id); render(); }, '', { 'aria-pressed': String(now === id), 'data-k': k + id })));
 const groupName = g => g || '未分组';
 
+const KIND = Object.fromEntries(GROUPS);
+const TYPES = { cex: '交易所', chain: '链上钱包', manual: '手动资产' };
+const flip = k => { ui.open.has(k) ? ui.open.delete(k) : ui.open.add(k); render(); };
+/** 按币的种类分段的条。颜色全页统一：同一种颜色永远是同一类币。 */
+const segments = (mix, label) => {
+  const list = GROUPS.map(([id]) => [id, Math.max(0, mix[id])]).filter(([, v]) => v > 0), all = list.reduce((t, [, v]) => t + v, 0) || 1;
+  return list.map(([id, v]) => h('i', { className: 'c-' + id, 'data-tip': `${KIND[id]} ${money(v)}，占 ${fmtPct(v / all)}`, style: { 'flex-grow': String(v / all) } }, label && v / all >= 0.08 && Math.round(v / all * 100) + '%'));
+};
+const mixText = mix => GROUPS.filter(([id]) => mix[id] > 0.5).map(([id, name]) => `${name} ${money(mix[id])}`).join('，');
+
 function where(sum) {
   const grouped = sum.byGroup.some(g => g.name), byGroup = grouped && ui.by === 'group';
-  const bar = (usd, max) => h('div', { className: 'bar' }, h('i', { style: { width: Math.max(0, usd / max * 100) + '%' } }));
-  const share = usd => sum.total > 0 && h('small', {}, fmtPct(usd / sum.total));
-  let list;
-  if (byGroup) {
-    const max = Math.max(...sum.byGroup.map(g => g.usd), 1);
-    list = sum.byGroup.map(g => h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, groupName(g.name), h('small', {}, `${g.count} 个账户`)), h('span', { className: 'val' }, money(g.usd), share(g.usd))), bar(g.usd, max)));
-  } else {
-    const max = Math.max(...sum.accounts.map(a => a.usd), 1);
-    list = sum.accounts.toSorted((a, b) => b.usd - a.usd).map(a =>
-      h('li', {}, h('div', { className: 'row' }, h('span', { className: 'name' }, a.label, h('small', {}, [a.sub !== a.label && a.sub, a.src?.cold && '冷钱包', a.group].filter(Boolean).join(' · '))),
-        h('span', { className: 'val' }, a.loaded ? money(a.usd) : a.error ? '没读到' : '等待中', a.loaded && share(a.usd))),
-        bar(a.usd, max),
-        a.error && h('p', { className: 'warn' }, `⚠ ${a.error}${a.loaded ? `。显示的是${ago(a.at)}的数据` : ''}`),
-        a.warnings.length > 0 && h('details', { className: 'soft' }, h('summary', {}, `${a.warnings.length} 条提醒`), h('ul', {}, a.warnings.map(w => h('li', {}, w.text))))));
-  }
-  return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '钱放在哪'), grouped && seg('查看方式', [['account', '按账户'], ['group', '按分组']], ui.by, v => { ui.by = v; }, 'by')), h('ul', { className: 'accs' }, list));
+  const max = Math.max(...sum.accounts.map(a => a.usd), 1), share = usd => (sum.total > 0 ? fmtPct(usd / sum.total) : '');
+  const plus = GROUPS.filter(([id]) => sum.groups[id] > 0.005), base = plus.reduce((t, [id]) => t + sum.groups[id], 0) || 1;
+  const ranked = sum.accounts.filter(a => a.usd > 0).sort((a, b) => b.usd - a.usd);
+
+  const row = a => {
+    const k = 'acc:' + a.id, open = ui.open.has(k), few = a.warnings.length === 1;
+    const holds = a.holds.filter(x => !S.settings.hideSmall || Math.abs(x.usd || 0) >= 1).sort((x, y) => (y.usd || 0) - (x.usd || 0));
+    return h('li', {},
+      h('button', { type: 'button', className: 'acc', 'aria-expanded': String(open), 'data-k': k, onclick: () => flip(k) },
+        h('span', { className: 'name' }, h('b', {}, a.label), h('small', {}, [a.sub !== a.label && a.sub, a.src?.cold && '冷钱包', !byGroup && a.group].filter(Boolean).join(' · '))),
+        h('span', { className: 'track' }, a.usd > 0 && h('span', { className: 'mix', role: 'img', 'aria-label': mixText(a.mix), style: { width: Math.max(0.6, a.usd / max * 100) + '%' } }, segments(a.mix))),
+        h('span', { className: 'val' }, a.loaded ? money(a.usd) : a.error ? '没读到' : '等待中'), h('small', { className: 'pct' }, a.loaded ? share(a.usd) : '')),
+      a.error && h('p', { className: 'warn' }, `⚠ ${a.error}${a.loaded ? `。显示的是${ago(a.at)}的数据` : ''}`),
+      few && h('p', { className: 'soft' }, 'ⓘ ' + a.warnings[0].text),
+      a.warnings.length > 1 && h('details', { className: 'soft' }, h('summary', {}, `ⓘ ${a.warnings.length} 条提醒，点开看`), h('ul', {}, a.warnings.map(w => h('li', {}, w.text)))),
+      open && h('ul', { className: 'holds' }, holds.length ? holds.slice(0, 30).map(x => h('li', {}, h('i', { className: 'c-' + x.kind }), h('b', {}, x.symbol), h('small', {}, x.place), h('span', { className: 'n' }, amount(x.amount)), h('span', { className: 'n strong' }, x.usd === null ? '没有价格' : money(x.usd)))) : h('li', { className: 'none' }, '没有超过 1 美元的资产。'),
+        holds.length > 30 && h('li', { className: 'none' }, `还有 ${holds.length - 30} 项，在下面的持仓明细里看。`)));
+  };
+  const part = (id, name, list) => {
+    if (!list.length) return null;
+    const usd = list.reduce((t, a) => t + a.usd, 0), sorted = list.toSorted((a, b) => b.usd - a.usd);
+    // 不到总额 0.5% 的小账户收在一起；有报错或提醒的照常显示
+    const tiny = sorted.filter(a => a.loaded && !a.error && !a.warnings.length && a.usd < sum.total * 0.005), fold = tiny.length > 1, k = 'tiny:' + id, open = ui.open.has(k);
+    return h('div', { className: 'part' }, h('h3', {}, h('span', {}, name), h('span', { className: 'val' }, money(usd)), h('small', { className: 'pct' }, share(usd))),
+      h('ul', { className: 'accs' }, sorted.filter(a => !fold || !tiny.includes(a)).map(row),
+        fold && h('li', {}, h('button', { type: 'button', className: 'acc tiny', 'aria-expanded': String(open), 'data-k': k, onclick: () => flip(k) }, h('span', { className: 'name' }, `另外 ${tiny.length} 个小账户`), h('span', { className: 'track' }), h('span', { className: 'val' }, money(tiny.reduce((t, a) => t + a.usd, 0))), h('small', { className: 'pct' }))),
+        fold && open && tiny.map(row)));
+  };
+
+  // 一句话说清楚：主要是什么币、主要在哪
+  const [topId] = plus.toSorted((a, b) => sum.groups[b[0]] - sum.groups[a[0]])[0] || [];
+  let n = 0, got = 0; while (n < Math.min(3, ranked.length) && got < sum.total * 0.8) got += ranked[n++].usd;
+  const lead = topId && ranked.length > 0 && sum.total > 0 && `每 100 块里，约 ${Math.round(sum.groups[topId] / base * 100)} 块是${/^[A-Z]/.test(KIND[topId]) ? ' ' : ''}${KIND[topId]}。` + (ranked.length > 1 ? `钱主要在${ranked.slice(0, n).map(a => `“${a.label}”`).join('、')}${n > 1 ? '，合起来' : '，'}占 ${Math.round(got / sum.total * 100)}%。` : '');
+
+  return h('section', {}, h('div', { className: 'head' }, h('h2', {}, '钱放在哪，是什么币'), grouped && seg('查看方式', [['account', '按平台'], ['group', '按分组']], ui.by, v => { ui.by = v; }, 'by')),
+    lead && h('p', { className: 'lead' }, lead),
+    h('div', { className: 'split', role: 'img', 'aria-label': plus.map(([id, name]) => `${name} ${fmtPct(sum.groups[id] / base)}`).join('，') }, segments(sum.groups, true)),
+    h('ul', { className: 'legend' }, GROUPS.filter(([id]) => Math.abs(sum.groups[id]) >= 0.01).map(([id, name]) => h('li', {}, h('i', { className: 'c-' + id }), h('span', {}, name), h('b', {}, money(sum.groups[id])),
+      (sum.groups[id] < 0 || sum.groups[id] / base < 0.08) && h('small', {}, sum.groups[id] < 0 ? '负债' : fmtPct(sum.groups[id] / base))))),
+    byGroup ? sum.byGroup.map(g => part('g' + g.name, groupName(g.name), sum.accounts.filter(a => a.group === g.name))) : Object.entries(TYPES).map(([t, name]) => part(t, name, sum.accounts.filter(a => a.type === t))),
+    h('p', { className: 'note' }, '条越长钱越多，颜色表示里面是什么币。点账户能看明细。stETH 算在 ETH 里，WBTC、cbBTC 算在 BTC 里。'));
 }
 
 // 体检的三项指标来自 0xRabit/dsh-crypto-portfolio，见 health.js
@@ -236,13 +274,13 @@ function health(sum) {
   const c = checkup(sum);
   if (!c) return null;
   const pct = x => fmtPct(x), line = v => Math.round(v * 100) + '%';
-  const card = (title, x, text, detail, risky = LEVEL[x.level][1]) => h('li', {}, h('div', { className: 'row' }, h('h3', {}, title), h('span', { className: 'level ' + x.level }, h('i', { 'aria-hidden': 'true' }, LEVEL[x.level][0]), x.level === 'risk' ? risky : LEVEL[x.level][1])),
+  const card = (title, x, text, detail, risky = LEVEL[x.level][1]) => h('li', {}, h('div', { className: 'row' }, h('h3', {}, title), !risky ? h('small', {}, '还没标记') : h('span', { className: 'level ' + x.level }, h('i', { 'aria-hidden': 'true' }, LEVEL[x.level][0]), x.level === 'risk' ? risky : LEVEL[x.level][1])),
     h('p', { className: 'num' }, pct(x.ratio)), h('p', {}, text), h('small', {}, detail));
   const marked = S.wallets.some(w => w.cold);
   return h('section', {}, h('h2', {}, '资产体检'), h('ul', { className: 'checks' },
     card('波动大的币', c.volatile, c.volatile.level === 'ok' ? '行情大跌时，缓冲还算充足。' : '行情大跌时总资产会跟着明显缩水。', `稳定币 ${pct(c.volatile.parts.stable)}，BTC ${pct(c.volatile.parts.btc)}。超过 ${line(LIMITS.volatile[0])} 提醒`),
     card('最大的一个账户', c.single, c.single.level === 'ok' ? '没有把钱过度集中在一处。' : `“${c.single.label}”一旦出问题，影响会很大。`, `不含手动资产。超过 ${line(LIMITS.single[0])} 提醒`),
-    card('冷钱包', c.cold, marked ? (c.cold.level === 'ok' ? '大部分资产不受交易所和联网钱包影响。' : '大部分资产放在交易所或联网钱包里。') : '还没有标记冷钱包。用硬件钱包的话，去“设置 → 钱包 → 编辑”里标上。', `联网钱包 ${pct(c.cold.parts.hot)}，交易所 ${pct(c.cold.parts.cex)}。低于 ${line(LIMITS.cold[0])} 提醒`, '偏低')),
+    card('冷钱包', c.cold, marked ? (c.cold.level === 'ok' ? '大部分资产不受交易所和联网钱包影响。' : '大部分资产放在交易所或联网钱包里。') : '还没有标记冷钱包。用硬件钱包的话，去“设置 → 钱包 → 编辑”里标上。', `联网钱包 ${pct(c.cold.parts.hot)}，交易所 ${pct(c.cold.parts.cex)}。低于 ${line(LIMITS.cold[0])} 提醒`, marked ? '偏低' : '')),
     h('p', { className: 'note' }, '这是按固定比例线算出来的提醒，不是投资建议。'));
 }
 
@@ -256,17 +294,7 @@ function perps(sum) {
     h('div', { className: 'deltas' }, stat('做多', money(long)), stat('做空', money(short)), stat('多空相抵后', long === short ? money(0) : `${long > short ? '净多' : '净空'} ${money(Math.abs(long - short))}`), stat('未实现盈亏', money(pnl, { sign: true }), tone(pnl))),
     h('table', { className: 'assets' }, h('thead', {}, h('tr', {}, h('th', {}, '合约'), h('th', {}, '方向'), h('th', { className: 'n' }, '仓位价值'), h('th', { className: 'n' }, '未实现盈亏'), h('th', { className: 'n wide' }, '在哪'))),
       h('tbody', {}, list.map(p => h('tr', {}, h('td', { className: 'strong' }, p.symbol), h('td', {}, p.side), h('td', { className: 'n' }, money(p.notional)), h('td', { className: 'n ' + tone(p.pnl) }, money(p.pnl, { sign: true })), h('td', { className: 'n wide' }, [p.account, /^(Hyperliquid|Lighter)$/.test(p.src) && p.src].filter(Boolean).join(' · ')))))),
-    h('p', { className: 'note' }, '盈亏已经算进总资产，仓位价值只供参考，不会重复相加。Bitget 的持仓网页读不到。'));
-}
-
-function makeup(sum) {
-  const list = GROUPS.map(([id, name]) => ({ id, name, usd: sum.groups[id] })).filter(g => Math.abs(g.usd) >= 0.01);
-  const pos = list.filter(g => g.usd > 0), base = pos.reduce((t, g) => t + g.usd, 0) || 1;
-  return h('section', {}, h('h2', {}, '都是什么币'),
-    h('div', { className: 'split', role: 'img', 'aria-label': pos.map(g => `${g.name} ${fmtPct(g.usd / base)}`).join('，') },
-      pos.map(g => h('i', { className: 'c-' + g.id, title: `${g.name} ${money(g.usd)} ${fmtPct(g.usd / base)}`, style: { 'flex-grow': String(g.usd / base) } }))),
-    h('ul', { className: 'legend' }, list.map(g => h('li', {}, h('i', { className: 'c-' + g.id }), h('span', {}, g.name), h('b', {}, money(g.usd)), h('small', {}, g.usd > 0 ? fmtPct(g.usd / base) : '负债')))),
-    h('p', { className: 'note' }, 'stETH 这类质押凭证算在 ETH 里，WBTC、cbBTC 算在 BTC 里。'));
+    h('p', { className: 'note' }, '盈亏已经算进总资产，仓位价值只供参考，不会重复相加。' + (relay.on ? '' : 'Bitget 的持仓网页读不到。')));
 }
 
 function holdings(all) {
@@ -274,7 +302,7 @@ function holdings(all) {
   if (!grouped || !names.includes(ui.group)) ui.group = null;
   const sum = summarize(S, { type: ui.type, group: ui.group }), st = S.settings;
   const types = [['all', '全部'], ['cex', '交易所'], ['chain', '链上'], ['manual', '手动']];
-  const small = a => Math.abs(a.usd) < 1;
+  const small = a => Math.abs(a.usd) < 1, top = Math.max(1, ...sum.assets.map(a => a.usd));
   const list = st.hideSmall ? sum.assets.filter(a => !small(a)) : sum.assets, hidden = sum.assets.length - list.length;
   const row = a => {
     const open = ui.open.has(a.key);
@@ -282,7 +310,7 @@ function holdings(all) {
     return [h('tr', { className: 'asset', onclick: e => { if (!e.target.closest('button')) toggle(); } },
       h('td', {}, h('button', { type: 'button', className: 'coin', 'aria-expanded': String(open), 'data-k': 'a' + a.key, onclick: toggle }, h('b', {}, a.symbol), a.unverified && h('small', {}, `未验证 ${a.contract ? short(a.contract) : ''}`))),
       h('td', { className: 'n wide' }, fmtPrice(a.price, cur())), h('td', { className: 'n' }, amount(a.amount)),
-      h('td', { className: 'n strong' }, a.priced ? money(a.usd) : '没有价格'), h('td', { className: 'n wide' }, sum.shown > 0 && a.priced ? fmtPct(a.usd / sum.shown) : '—')),
+      h('td', { className: 'n strong' }, a.priced ? money(a.usd) : '没有价格'), h('td', { className: 'n wide share' }, sum.shown > 0 && a.priced ? [a.usd > 0 && h('span', { className: 'mini' }, h('i', { className: 'c-' + a.kind, style: { width: Math.max(1, a.usd / top * 100) + '%' } })), fmtPct(a.usd / sum.shown)] : '—')),
     open && h('tr', { className: 'parts' }, h('td', { colspan: '5' }, h('ul', {}, a.parts.map(p => h('li', {}, h('span', {}, `${p.account} · ${p.place}`), h('span', { className: 'n' }, `${amount(p.amount)} ${p.symbol}`), h('span', { className: 'n' }, p.usd === null ? '—' : money(p.usd))))),
       h('div', { className: 'actions' }, a.contract && btn('复制合约地址', () => navigator.clipboard.writeText(a.contract).then(() => toast('已复制'), () => toast('复制失败')), 'link'),
         btn(a.unverified ? '这是垃圾币，不计入总额' : '不计入总额', () => { S.ignored.push(a.key); ui.open.delete(a.key); save(); render(); }, 'link'))))];
@@ -466,6 +494,18 @@ function tabSafety(redraw, dlg) {
       btn('清空全部数据', () => { if (confirm('删除这台设备上的所有密钥、地址和记录？\n\n没有备份的话无法恢复。不会影响你的真实资产。')) { K = null; localStorage.removeItem(vault.STORE_KEY); dlg.close(); lock(); } }, 'danger')),
   ];
 }
+
+// 鼠标停在色块上时显示说明
+const bubble = h('div', { id: 'bubble', role: 'tooltip', hidden: true });
+document.body.append(bubble);
+addEventListener('pointermove', e => {
+  const text = e.target.closest?.('[data-tip]')?.dataset.tip;
+  bubble.hidden = !text; if (!text) return;
+  bubble.textContent = text;
+  bubble.style.left = Math.max(8, Math.min(innerWidth - bubble.offsetWidth - 8, e.clientX - bubble.offsetWidth / 2)) + 'px';
+  bubble.style.top = (e.clientY > 60 ? e.clientY - bubble.offsetHeight - 12 : e.clientY + 18) + 'px';
+});
+document.addEventListener('pointerleave', () => { bubble.hidden = true; });
 
 // ==================== 启动 ====================
 if (window.top !== window.self) app.textContent = '为了安全，资产看板不能嵌在别的网页里打开。';

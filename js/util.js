@@ -68,13 +68,15 @@ export function fromUnits(raw, decimals) {
 export const mk = (symbol, amount, price, rest) => ({ symbol, amount, price, usd: price === null ? null : amount * price, verified: true, ...rest });
 
 // ---------- 显示格式 ----------
-export function fmtMoney(usd, cur, { compact = false, sign = false } = {}) {
+export function fmtMoney(usd, cur, { compact = false, sign = false, step = 0 } = {}) {
   const v = usd * cur.rate, a = Math.abs(v);
   const s = v < 0 ? '−' : sign && v > 0 ? '+' : '';
   let body;
   if (compact && a >= 1e4) {
     const [d, u] = cur.code === 'CNY' ? (a >= 1e8 ? [1e8, '亿'] : [1e4, '万']) : a >= 1e9 ? [1e9, 'B'] : a >= 1e6 ? [1e6, 'M'] : [1e3, 'K'];
-    body = (a / d).toLocaleString('en-US', { maximumFractionDigits: a / d < 100 ? 1 : 0 }) + u;
+    let digits = a / d < 100 ? 1 : 0;
+    if (step) for (digits = 0; digits < 4 && Math.abs(step / d * 10 ** digits % 1) > 1e-6 && Math.abs(step / d * 10 ** digits % 1 - 1) > 1e-6;) digits++;
+    body = (a / d).toLocaleString('en-US', { minimumFractionDigits: step ? digits : 0, maximumFractionDigits: digits }) + u;
   } else {
     const digits = compact && a >= 100 ? 0 : 2;
     body = a.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
@@ -92,7 +94,7 @@ export function fmtAmount(n) {
   const digits = a >= 1000 ? 0 : a >= 1 ? 4 : a === 0 ? 0 : Math.min(10, 3 - Math.floor(Math.log10(a)));
   return (n < 0 ? '−' : '') + a.toLocaleString('en-US', { maximumFractionDigits: digits });
 }
-export const fmtPct = (r, sign = false) => !sign && r > 0 && r < 0.0001 ? '<0.01%' : (r < 0 ? '−' : sign && r > 0 ? '+' : '') + (Math.abs(r) * 100).toFixed(Math.abs(r) < 0.1 ? 2 : 1) + '%';
+export const fmtPct = (r, sign = false) => r === 0 ? '0%' : !sign && r > 0 && r < 0.0001 ? '<0.01%' : (r < 0 ? '−' : sign && r > 0 ? '+' : '') + (Math.abs(r) * 100).toFixed(Math.abs(r) < 0.1 ? 2 : 1) + '%';
 export function ago(t, now = Date.now()) {
   const m = Math.round((now - t) / 60000);
   if (m < 1) return '刚刚';

@@ -5,7 +5,7 @@ function ticks(lo, hi, n = 4) {
   const raw = (hi - lo) / n || 1, mag = 10 ** Math.floor(Math.log10(raw));
   const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw);
   const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + step * 1e-6; v += step) out.push(v);
-  return out;
+  return [out, step];
 }
 
 /** points: [{t, v}]，v 已换算成显示货币。 */
@@ -20,13 +20,14 @@ export function lineChart({ points, fmtAxis, fmtValue, label }) {
   function draw(W) {
     const t0 = points[0].t, t1 = points.at(-1).t, vs = points.map(p => p.v);
     let lo = Math.min(...vs), hi = Math.max(...vs);
-    const room = (hi - lo) * 0.12 || Math.abs(hi) * 0.02 || 1; lo -= room; hi += room;
+    const room = Math.max((hi - lo) * 0.12, (Math.abs(hi) * 0.06 - (hi - lo)) / 2) || 1; lo -= room; hi += room; // 至少留 6% 的上下范围，小波动不画成大涨大跌
     const x = t => pad.l + (W - pad.l - pad.r) * (t1 === t0 ? 1 : (t - t0) / (t1 - t0));
     const y = v => pad.t + (H - pad.t - pad.b) * (1 - (v - lo) / (hi - lo));
     const el = h('svg:svg', { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: 'img', tabindex: '0', 'aria-label': label });
-    for (const v of ticks(lo, hi)) el.append(
+    const [marks, step] = ticks(lo, hi);
+    for (const v of marks) el.append(
       h('svg:line', { x1: pad.l, x2: W - pad.r, y1: y(v), y2: y(v), class: 'grid' }),
-      h('svg:text', { x: pad.l - 8, y: y(v) + 4, class: 'tick', 'text-anchor': 'end' }, fmtAxis(v)));
+      h('svg:text', { x: pad.l - 8, y: y(v) + 4, class: 'tick', 'text-anchor': 'end' }, fmtAxis(v, step)));
     const n = Math.max(2, Math.min(6, Math.floor(W / 110)));
     let lastLabel = '';
     for (let i = 0; i < n; i++) {

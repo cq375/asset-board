@@ -107,18 +107,20 @@ const DEX = new Set(['Hyperliquid', 'Lighter']);
 export function summarize(s, { type = 'all', group = null } = {}) {
   const ignored = new Set(s.ignored), assets = new Map();
   const accs = accounts(s).map(a => {
-    const r = s.results[a.id]; let usd = 0, dexUsd = 0;
+    const r = s.results[a.id], mix = Object.fromEntries(GROUPS.map(([g]) => [g, 0])), holds = []; let usd = 0, dexUsd = 0;
     for (const i of r?.items || []) {
       const key = assetKey(i);
       if (ignored.has(key)) continue;
       usd += i.usd || 0; if (DEX.has(i.chain)) dexUsd += i.usd || 0;
+      const kind = groupOf(key); mix[kind] += i.usd || 0;
+      holds.push({ symbol: i.symbol, kind, place: [i.chain, i.place].filter(Boolean).join(' · '), amount: i.amount, usd: i.usd });
       if ((type !== 'all' && a.type !== type) || (group !== null && a.group !== group)) continue;
       let row = assets.get(key);
-      if (!row) assets.set(key, row = { key, symbol: key.split('|')[0], contract: key.includes('|') ? i.contract : undefined, unverified: i.verified === false, amount: 0, usd: 0, priced: false, parts: [] });
+      if (!row) assets.set(key, row = { key, kind, symbol: key.split('|')[0], contract: key.includes('|') ? i.contract : undefined, unverified: i.verified === false, amount: 0, usd: 0, priced: false, parts: [] });
       row.amount += i.amount; row.usd += i.usd || 0; row.priced ||= i.usd !== null;
       row.parts.push({ account: a.label, place: [i.chain, i.place].filter(Boolean).join(' · '), symbol: i.symbol, amount: i.amount, usd: i.usd });
     }
-    return { ...a, usd, dexUsd, positions: r?.positions || [], at: r?.at, error: r?.error, warnings: r?.warnings || [], loaded: !!r?.at };
+    return { ...a, usd, dexUsd, mix, holds, positions: r?.positions || [], at: r?.at, error: r?.error, warnings: r?.warnings || [], loaded: !!r?.at };
   });
   const rows = [...assets.values()];
   for (const r of rows) {
