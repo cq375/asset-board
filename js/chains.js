@@ -2,7 +2,7 @@
 import { getJson, postJson, num, fromUnits, pool, sleep, mk, UserError } from './util.js';
 import { llama } from './prices.js';
 import { hyperliquid, lighter } from './perpdex.js';
-import { indexersFor } from './indexers.js';
+import { indexersFor, usable } from './indexers.js';
 
 // 免密钥模式能识别的链与主流代币（地址均已在链上核对过 symbol 和 decimals）。
 const EVM = {
@@ -86,7 +86,27 @@ async function rpcBatch(urls, calls) {
   throw err;
 }
 
+// Blockscout 区块浏览器（免费、不用 Key）：补上主流币名单以外的代币。它有防机器人验证，偶尔会连不上，所以只当补充。
+const SCAN = { ethereum: 'eth', base: 'base', arbitrum: 'arbitrum', polygon: 'polygon' };
+const POLYGON_NATIVE = '0x0000000000000000000000000000000000001010'; // 原生币的影子合约，算进来会重复
+// 借贷平台的存款凭证：这里看不到对应的借款，只算存款会把资产算多，所以不计入。
+const RECEIPT = /^(aave|spark|compound|moonwell|radiant) (?!token$|capital$)|debt/i;
+async function scanTokens(id, address) {
+  const { items = [] } = await getJson(`https://${SCAN[id]}.blockscout.com/api/v2/addresses/${address}/tokens?type=ERC-20`, { timeout: 12000 });
+  const known = new Set([POLYGON_NATIVE, ...Object.values(EVM[id].tokens).map(t => t[0].toLowerCase())]);
+  const list = items.filter(({ token: t }) => num(t.exchange_rate) > 0 && num(t.circulating_market_cap) > 0 && t.decimals !== null && !known.has(t.address_hash.toLowerCase()) && !RECEIPT.test(t.name || ''));
+  if (!list.length) return [];
+  const price = await llama(list.map(x => `${id}:${x.token.address_hash}`));
+  return list.flatMap(({ token: t, value }) => {
+    const p = price(`${id}:${t.address_hash}`)?.price, ratio = p / num(t.exchange_rate);
+    if (!(ratio > 0.8 && ratio < 1.25)) return []; // 两家行情对不上的，多半没有真实成交，宁可不算也不虚高
+    return [mk(t.symbol || '?', fromUnits(value, Number(t.decimals)), p, { chain: EVM[id].name, contract: t.address_hash, place: '钱包', verified: num(t.circulating_market_cap) >= 1e7, src: 'scan' })];
+  });
+}
+
 async function evmBasic(address) {
+  const extra = [], missed = [];
+  const scans = Promise.all(Object.keys(SCAN).map(id => scanTokens(id, address).then(x => extra.push(...x), () => missed.push(EVM[id].name))));
   const data = '0x70a08231' + address.slice(2).toLowerCase().padStart(64, '0');
   const warnings = [], found = [];
   await pool(Object.entries(EVM), 4, async ([id, c]) => {
@@ -102,7 +122,9 @@ async function evmBasic(address) {
   });
   if (warnings.length === Object.keys(EVM).length) throw new UserError('所有公链节点都连不上，请检查网络或代理');
   const price = found.length ? await llama(found.map(f => f.pid)) : () => null;
-  return { warnings, items: found.map(({ pid, ...f }) => mk(f.symbol, f.amount, price(pid)?.price ?? null, { chain: f.chain, contract: f.contract, place: '钱包', src: 'basic' })) };
+  await scans;
+  if (missed.length) warnings.push({ scan: missed, text: `${missed.join('、')} 上的小众代币这次没读到（主流币不受影响）` });
+  return { warnings, items: found.map(({ pid, ...f }) => mk(f.symbol, f.amount, price(pid)?.price ?? null, { chain: f.chain, contract: f.contract, place: '钱包', src: 'basic' })).concat(extra) };
 }
 
 const SOL_KNOWN = { EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: 'USDC', Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB: 'USDT', So11111111111111111111111111111111111111112: 'SOL' };
@@ -214,7 +236,10 @@ export async function readWallet(acc, { keys = {}, reuse, skip = [] } = {}) {
   const basic = () => (acc.kind === 'evm' ? evmBasic(acc.address) : solanaBasic(acc.address));
   const main = async () => {
     const sources = indexersFor(acc.kind, keys), failed = [];
-    if (!sources.length) return basic();
+    if (!sources.length) {
+      const r = await basic();
+      return keys.zerion && !usable('zerion') ? { ...r, warnings: [...r.warnings, { text: 'Zerion 只能在本机打开时使用，网页版这里只读到钱包里的代币，没有 DeFi 仓位' }] } : r;
+    }
     if (reuse) return { items: reuse.items, warnings: [], fullAt: reuse.at };
     for (const x of sources) {
       try { return { items: await x.read(acc.address, x.key, skip), warnings: failed.map(text => ({ text: `${text}，已自动换用 ${x.name}` })), fullAt: Date.now() }; }

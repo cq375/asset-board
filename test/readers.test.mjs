@@ -4,8 +4,9 @@ import assert from 'node:assert/strict';
 import { readBinance, readOkx, readBybit, readBitget, readAster } from '../js/exchanges.js';
 import { readWallet } from '../js/chains.js';
 import { hyperliquid, lighter } from '../js/perpdex.js';
-import { INDEXERS } from '../js/indexers.js';
+import { INDEXERS, isLocal } from '../js/indexers.js';
 import { Prices, llama, usdCny } from '../js/prices.js';
+import { fillGaps } from '../js/portfolio.js';
 
 let routes = {}, seen = [], ws = () => [];
 globalThis.fetch = async (url, opt = {}) => {
@@ -160,4 +161,15 @@ test('行情备用源：主源挂了，主流币和汇率换 CoinGecko；含合�
   reset({ 'coins.llama.fi': { __status: 500 }, 'er-api': { __status: 500 }, 'ids=dogecoin': { dogecoin: { usd: 0.1 } }, 'vs_currencies=usd,cny': { bitcoin: { usd: 100, cny: 700 } } });
   assert.equal((await llama(['coingecko:dogecoin']))('coingecko:dogecoin').price, 0.1); assert.equal(await usdCny(), 7);
   await assert.rejects(llama(['coingecko:dogecoin', 'tron:X']));
+});
+
+test('Blockscout 补充代币：两家价格对得上才算，存款凭证和已有的币不重复，读不到时沿用旧的', async () => {
+  const A = '0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045', t = (address_hash, symbol, name, exchange_rate, cap = '50000000') => ({ value: '3000000', token: { address_hash, symbol, name, exchange_rate, circulating_market_cap: cap, decimals: '6' } });
+  const rpc = b => b.map(c => ({ id: c.id, result: '0x' })).map((r, i) => (b[i].method === 'eth_getBalance' ? { ...r, result: '0x0' } : r));
+  const api = { ...dexOff, 'publicnode.com': rpc, 'rpc.hyperliquid.xyz': rpc, 'blockscout.com': { items: [] }, 'coins.llama.fi': { coins: { 'ethereum:0xaaa': { price: 2, confidence: 0.99 }, 'ethereum:0xbbb': { price: 100, confidence: 0.99 }, 'ethereum:0xccc': { price: 1, confidence: 0.99 }, 'ethereum:0xeee': { price: 0.0298, confidence: 0.99 } } } };
+  reset({ ...api, 'eth.blockscout.com': { items: [t('0xaaa', 'LDO', 'Lido DAO', '2.1'), t('0xbbb', 'SCAM', 'Scam', '1'), t('0xeee', 'THIN', 'Thin market', '0.0217'), t('0xccc', 'aEthUSDC', 'Aave Ethereum USDC', '1'), t('0xddd', 'NOPE', 'No price', null), t('0xdAC17F958D2ee523a2206206994597C13D831ec7', 'USDT', 'Tether', '1')] } });
+  const r = await readWallet({ kind: 'evm', address: A }); assert.deepEqual(r.items.map(i => [i.symbol, i.usd, i.verified]), [['LDO', 6, true]]); assert.equal(r.warnings.length, 0);
+  reset({ ...api, 'eth.blockscout.com': { __status: 403 } }); const bad = await readWallet({ kind: 'evm', address: A });
+  assert.equal(bad.items.length, 0); const filled = fillGaps(bad, r); assert.equal(total(filled), 6); assert.match(filled.warnings[0].text, /Ethereum.*上次/);
+  assert.equal(isLocal, true);
 });

@@ -23,9 +23,14 @@
 | Aster | 现货、合约 | |
 | Hyperliquid | 现货、合约、第三方盘、金库、质押 | |
 | Lighter | 现货、合约、金库、质押 | 正在解锁的资产 |
-| EVM | 8 条链的主流币；填 Zerion 或 DeBank Key 后可读全部代币和 DeFi | |
-| Solana | 有市价的代币；填 Zerion Key 后可读 DeFi | 没填 Key 时的质押 |
+| EVM | 8 条链的主流币，以太坊、Base、Arbitrum、Polygon 上有市价的其他代币；填 Key 后可读全部代币和 DeFi（见下） | 没填 Key 时的 DeFi 仓位 |
+| Solana | 有市价的代币；填 Zerion Key 后可读 DeFi（见下） | 没填 Key 时的质押和 DeFi |
 | Bitcoin、Tron、Sui、TON、狗狗币 | 余额；Tron、Sui、TON 含质押和有市价的代币 | |
+
+想读到质押、借贷、流动性这些 DeFi 仓位，有两个办法：
+
+- **Zerion，免费**：Zerion 规定只有本机打开的网页能用，所以要用“本机”方式打开看板，网页版不行。
+- **DeBank，付费**：网页版和本机都能用，只覆盖 EVM 链，需要先在 DeBank Cloud 买额度。
 
 Gate、Backpack、Extended 不允许网页直接读取，纯前端做不到，请用“手动资产”补上。
 
@@ -53,7 +58,7 @@ Gate、Backpack、Extended 不允许网页直接读取，纯前端做不到，�
 - Secret 只在浏览器里计算签名，不会发出去。
 - `index.html` 顶部有一份连接白名单，网页只能连接名单里的地址，也不能加载外部代码。
 - 欧易、Bybit 的密钥如果带交易或提币权限，会直接拒绝。币安、Bitget、Aster 的权限网页查不到，要自己确认只勾了读取。
-- 查询余额时，公开的钱包地址会发给对应的公共服务（公链节点、DefiLlama、Jupiter、Hyperliquid、Lighter 等），它们能看到你查了哪些地址。
+- 查询余额时，公开的钱包地址会发给对应的公共服务（公链节点、Blockscout、DefiLlama、Jupiter、Hyperliquid、Lighter 等），它们能看到你查了哪些地址。
 
 ## 致谢与来源
 

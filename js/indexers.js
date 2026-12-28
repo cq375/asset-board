@@ -81,7 +81,11 @@ async function debank(address, key, skip) {
 
 export const INDEXERS = {
   debank: { name: 'DeBank', kinds: ['evm'], read: debank },
-  zerion: { name: 'Zerion', kinds: ['evm', 'solana'], read: zerion },
+  // Zerion 官方规定：网页里只允许 localhost 访问，部署到网址上会被它拒绝。
+  zerion: { name: 'Zerion', kinds: ['evm', 'solana'], read: zerion, localOnly: true },
 };
+const host = globalThis.location?.hostname;
+export const isLocal = !host || host === 'localhost' || host === '127.0.0.1' || host.endsWith('.local');
+export const usable = id => isLocal || !INDEXERS[id].localOnly;
 /** 这个钱包能用哪些数据服务，按优先顺序。 */
-export const indexersFor = (kind, keys) => Object.entries(INDEXERS).filter(([id, x]) => keys[id] && x.kinds.includes(kind)).map(([id, x]) => ({ ...x, key: keys[id] }));
+export const indexersFor = (kind, keys) => Object.entries(INDEXERS).filter(([id, x]) => keys[id] && usable(id) && x.kinds.includes(kind)).map(([id, x]) => ({ ...x, key: keys[id] }));

@@ -6,7 +6,7 @@ import { detectAddress, KIND_NAME } from './chains.js';
 import { emptyState, refresh, readAccount, summarize, change, record, snapTotal, accounts, short, GROUPS } from './portfolio.js';
 import { Prices } from './prices.js';
 import { lineChart } from './chart.js';
-import { INDEXERS } from './indexers.js';
+import { INDEXERS, usable } from './indexers.js';
 import { checkup, LIMITS } from './health.js';
 import { demoState } from './demo.js';
 
@@ -382,20 +382,21 @@ function tabWallets(redraw) {
       if (!add.length) throw new UserError('这些地址都已经添加过了');
       S.wallets.push(...add); save(); redraw(); toast(`已添加 ${add.length} 个钱包，正在读取`); doRefresh();
     }),
-    !S.settings.zerion && !S.settings.debank && h('p', { className: 'note' }, 'EVM 链现在只能认出几十种主流币，看不到质押、借贷、流动性仓位。去“数据源”里填一个免费的 Key 就能补全。'),
+    !S.settings.zerion && !S.settings.debank && h('p', { className: 'note' }, '现在能读到 EVM 钱包里的主流币，以及以太坊、Base、Arbitrum、Polygon 上有市价的其他代币。质押、借贷、流动性仓位要在“数据源”里填 Key 才能读到。'),
   ];
 }
 
 const SOURCE_INFO = {
-  zerion: { title: 'Zerion（推荐，有免费额度）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。' },
-  debank: { title: 'DeBank（付费）', url: 'https://cloud.debank.com', text: '覆盖的 EVM 链和协议更多，需要在它那里先买额度。两个都填的话，EVM 优先用 DeBank，失败了自动换 Zerion。' },
+  zerion: { title: 'Zerion（免费，只能在本机打开时用）', url: 'https://dashboard.zerion.io', text: '补全 EVM 和 Solana 的全部代币，以及质押、借贷、流动性仓位。Zerion 规定只有本机打开的网页能用，部署在网址上的不行。' },
+  debank: { title: 'DeBank（付费，网页版也能用）', url: 'https://cloud.debank.com', text: '覆盖的 EVM 链和协议更多，需要在它那里先买额度。两个都填的话，EVM 优先用 DeBank，失败了自动换 Zerion。' },
 };
+const LOCAL_HINT = '你现在用的是网页版，这一项用不了。想免费读到 DeFi 仓位，可以在苹果电脑上下载这个项目，双击“启动看板.command”打开，再用备份文件把数据搬过去。';
 function tabSources(redraw) {
   return [h('p', { className: 'note' }, '都可以不填。填了之后，对应的服务能看到你查询了哪些地址。为了省额度，同一个钱包半小时内只会重新查一次，手动点“刷新”除外。'),
     Object.entries(SOURCE_INFO).map(([id, x]) => {
       const key = secretInput(), name = INDEXERS[id].name;
       return [h('h3', {}, x.title), h('p', { className: 'note' }, x.text, ' 创建地址：', h('a', { href: x.url, target: '_blank', rel: 'noopener noreferrer' }, new URL(x.url).host)),
-        S.settings[id] ? h('ul', { className: 'items' }, itemRow(`${name} 已启用`, `尾号 ${S.settings[id].slice(-4)}`, `${name} Key`, () => { S.settings[id] = ''; save(); redraw(); })) :
+        S.settings[id] ? h('ul', { className: 'items' }, itemRow(usable(id) ? `${name} 已启用` : `${name} 已保存，网页版不会使用`, `尾号 ${S.settings[id].slice(-4)}`, `${name} Key`, () => { S.settings[id] = ''; save(); redraw(); })) : !usable(id) ? h('p', { className: 'note' }, LOCAL_HINT) :
           form([field(`${name} Key`, key)], '测试并启用', async () => {
             const v = key.value.trim(); if (!/^[\x21-\x7e]+$/.test(v)) throw new UserError('Key 里有不该出现的字符，请重新复制');
             await INDEXERS[id].read(S.wallets.find(w => INDEXERS[id].kinds.includes(w.kind))?.address || '0x0000000000000000000000000000000000000001', v, []);

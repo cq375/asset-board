@@ -48,14 +48,19 @@ export function fillGaps(result, prev) {
     if (w.degraded) {
       const old = prev.items.filter(i => i.src === 'full');
       if (old.length) {
-        for (let i = items.length - 1; i >= 0; i--) if (items[i].src === 'basic') items.splice(i, 1);
+        for (let i = items.length - 1; i >= 0; i--) if (items[i].src === 'basic' || items[i].src === 'scan') items.splice(i, 1);
         items.push(...old); warnings.push({ text: w.text.replace('这次只读到主流币', '先用上次的完整数据') });
         continue;
       }
     }
+    if (w.scan) {
+      const old = items.some(i => i.src === 'full') ? [] : prev.items.filter(i => i.src === 'scan' && w.scan.includes(i.chain));
+      items.push(...old); warnings.push(old.length ? { ...w, text: w.text + '（先用上次的数据）' } : w);
+      continue;
+    }
     const where = w.place || w.chain;
     if (!where) { warnings.push(w); continue; }
-    const old = w.place ? prev.items.filter(i => i.place === where) : prev.items.filter(i => i.chain === where && i.src !== 'full');
+    const old = w.place ? prev.items.filter(i => i.place === where) : prev.items.filter(i => i.chain === where && i.src !== 'full' && i.src !== 'scan');
     const oldPos = (prev.positions || []).filter(p => p.src === where);
     if (!carried.has(where)) {
       carried.add(where);
