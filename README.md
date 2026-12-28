@@ -59,7 +59,7 @@ Backpack、Extended 不允许网页直接读取，纯前端做不到，请用“
 ```
 # 1. 网页文件和转发程序
 sudo mkdir -p /var/www/asset-board /opt/asset-board
-sudo cp -r index.html manifest.webmanifest icon.svg icon-180.png css js /var/www/asset-board/
+sudo cp -r index.html manifest.webmanifest icon.svg icon-180.png css js font /var/www/asset-board/
 sudo cp server/relay.py /opt/asset-board/
 
 # 2. 生成访问口令。屏幕上显示的这一行要自己存好，服务器上只留哈希值
@@ -108,6 +108,8 @@ sudo systemctl reload caddy
 ## 致谢与来源
 
 这个项目参考了两位独立开发者的开源作品，谢谢他们。两个项目都是 MIT 许可证，版权声明原文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+界面里的数字和英文字体是 [Space Grotesk](https://github.com/floriankarsten/space-grotesk)，SIL OFL 1.1 许可证。
 
 ### [0xRabit/dsh-crypto-portfolio](https://github.com/0xRabit/dsh-crypto-portfolio)，作者 [0xRabit](https://github.com/0xRabit)
 

@@ -57,3 +57,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Space Grotesk 字体
+
+界面里的数字和英文使用 Space Grotesk，来源 https://github.com/floriankarsten/space-grotesk ，按 SIL Open Font License 1.1 授权。字体文件未修改，授权全文见 `font/OFL.txt`。
