@@ -9,7 +9,13 @@ const plain = !host || host === 'localhost' || host === '127.0.0.1' || host.ends
 export const relayReady = plain ? Promise.resolve() : fetch('/relay', { cache: 'no-store', signal: AbortSignal.timeout(8000) })
   .then(r => r.json()).then(j => { relay.available = j.relay === 1; }).catch(() => {});
 
-export const relayed = url => relay.on && HOSTS.has(new URL(url).host);
+const BIG = /\/tickers?(\/price)?$/; // 整份行情是公开数据，而且很大
+/** 'only'：必须经服务器；'backup'：先直接连，连不上再经服务器；''：不经服务器。 */
+export function relayed(url) {
+  const u = new URL(url);
+  if (!relay.on || !HOSTS.has(u.host)) return '';
+  return BIG.test(u.pathname) && u.host !== 'api.gateio.ws' ? 'backup' : 'only';
+}
 async function call(path, key, body, timeout) {
   const r = await fetch(path, {
     method: body ? 'POST' : 'GET', body: body && JSON.stringify(body), cache: 'no-store', credentials: 'omit',

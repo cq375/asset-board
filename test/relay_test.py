@@ -66,5 +66,43 @@ class T(unittest.TestCase):
         finally: relay.PER_MINUTE = 300
 
 
+REAL_FETCH = relay.fetch
+
+
+class Reuse(unittest.TestCase):
+    def test_连接会复用_对方关掉旧连接时自动换新的(self):
+        from http.server import BaseHTTPRequestHandler
+        opened, drop = [], []
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *a): pass
+            def do_GET(self):
+                self.send_response(200); self.send_header('content-length', '2'); self.end_headers(); self.wfile.write(b'ok')
+                if drop: self.connection.shutdown(2); self.close_connection = True
+        web = ThreadingHTTPServer(('127.0.0.1', 0), H); threading.Thread(target=web.serve_forever, daemon=True).start()
+
+        def dial(host, timeout):
+            opened.append(host); c = http.client.HTTPConnection('127.0.0.1', web.server_port, timeout=5); c.connect(); c.auto_open = 0; return c
+        old, relay.dial = relay.dial, dial
+        try:
+            for _ in range(3): self.assertEqual(REAL_FETCH('GET', 'x', '/', {}), (200, b'ok'))
+            self.assertEqual(len(opened), 1)
+            drop.append(1); REAL_FETCH('GET', 'x', '/', {})
+            self.assertEqual(REAL_FETCH('GET', 'x', '/', {}), (200, b'ok')); self.assertEqual(len(opened), 2)
+        finally:
+            relay.dial = old; web.shutdown(); web.server_close()
+
+
+class Zip(unittest.TestCase):
+    def test_解压正常且防止压缩炸弹(self):
+        import gzip
+        self.assertEqual(relay.unzip(gzip.compress(b'{"a":1}')), b'{"a":1}')
+        old, relay.MAX_REPLY = relay.MAX_REPLY, 1000
+        try: self.assertEqual(len(relay.unzip(gzip.compress(b'0' * 10**6))), 1001)
+        finally: relay.MAX_REPLY = old
+        self.assertRaises(OSError, relay.unzip, b'not gzip')
+
+
 if __name__ == '__main__':
     unittest.main()

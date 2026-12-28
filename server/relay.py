@@ -20,6 +20,7 @@ import ssl
 import sys
 import threading
 import time
+import zlib
 from collections import deque
 from urllib.parse import urlsplit
 
@@ -118,22 +119,83 @@ def connect(host, timeout):
     raise error
 
 
-def fetch(method, host, target, headers):
-    timeout = 45 if host == 'api.zerion.io' else 20
+def unzip(data):
+    try:
+        return zlib.decompressobj(31).decompress(data, MAX_REPLY + 1)
+    except zlib.error:
+        raise OSError('gzip') from None
+
+
+class Pool:
+    """用过的连接留一小会儿给下次用，省流量也更快。"""
+
+    def __init__(self):
+        self.lock, self.idle = threading.Lock(), {}
+
+    def take(self, host):
+        with self.lock:
+            stock = self.idle.get(host, [])
+            while stock:
+                conn, since = stock.pop()
+                if time.monotonic() - since < 20:
+                    return conn
+                conn.close()
+        return None
+
+    def give(self, host, conn):
+        with self.lock:
+            stock = self.idle.setdefault(host, [])
+            if len(stock) < 4:
+                return stock.append((conn, time.monotonic()))
+        conn.close()
+
+
+POOL = Pool()
+
+
+def dial(host, timeout):
     conn = http.client.HTTPSConnection(host, timeout=timeout)
+    conn.auto_open = 0  # 不许它自己重连，否则可能走到 IPv6
     raw = connect(host, 10)
     try:
         raw.settimeout(timeout)
         conn.sock = TLS.wrap_socket(raw, server_hostname=host)
-        conn.request(method, target, headers={'user-agent': 'Mozilla/5.0', 'accept': 'application/json', **headers})
+    except BaseException:
+        raw.close()
+        raise
+    return conn
+
+
+def ask(conn, method, host, target, headers):
+    try:
+        conn.request(method, target, headers={'user-agent': 'Mozilla/5.0', 'accept': 'application/json', 'accept-encoding': 'gzip', **headers})
         r = conn.getresponse()
         body = r.read(MAX_REPLY + 1)
         if len(body) > MAX_REPLY:
             raise RelayError('%s 返回的内容太大' % host)
-        return r.status, body
-    finally:
+    except BaseException:
         conn.close()
-        raw.close()
+        raise
+    if not r.will_close:
+        POOL.give(host, conn)
+    if r.getheader('content-encoding', '').lower() == 'gzip':
+        body = unzip(body)
+        if len(body) > MAX_REPLY:
+            raise RelayError('%s 返回的内容太大' % host)
+    return r.status, body
+
+
+def fetch(method, host, target, headers):
+    timeout = 45 if host == 'api.zerion.io' else 20
+    conn = POOL.take(host)
+    if conn:
+        try:
+            return ask(conn, method, host, target, headers)
+        except socket.timeout:
+            raise
+        except (OSError, http.client.HTTPException):
+            pass  # 对方已经关掉了旧连接，换新的再问一次（都是查询，重复问没有影响）
+    return ask(dial(host, timeout), method, host, target, headers)
 
 
 def relay(req):

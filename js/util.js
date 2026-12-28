@@ -10,22 +10,24 @@ export class UserError extends Error {}
 /** 发请求并解析 JSON。网络层失败抛 UserError；HTTP 错误码交给调用方判断。 */
 export async function request(url, { method = 'GET', headers, body, timeout = 20000 } = {}) {
   const host = new URL(url).host;
+  const via = relayed(url);
+  const viaServer = async () => {
+    const r = await forward(url, method, headers).catch(() => ({ error: '连不上你的服务器，请检查网络' }));
+    if (r.error) throw new UserError(r.error);
+    let j = null; try { j = JSON.parse(r.body); } catch { /* 不是 JSON，留空 */ }
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: j };
+  };
+  if (via === 'only') return viaServer();
   let res, text;
   try {
-    if (relayed(url)) {
-      const r = await forward(url, method, headers);
-      if (r.error) throw new UserError(r.error);
-      let j = null; try { j = JSON.parse(r.body); } catch { /* 不是 JSON，留空 */ }
-      return { ok: r.status >= 200 && r.status < 300, status: r.status, json: j };
-    }
     res = await fetch(url, {
       method, headers, body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store',
-      signal: AbortSignal.timeout(timeout),
+      signal: AbortSignal.timeout(via ? 10000 : timeout),
     });
     text = await res.text();
   } catch (e) {
-    if (e instanceof UserError) throw e;
+    if (via === 'backup') return viaServer();
     throw new UserError(e.name === 'TimeoutError' ? `${host} 响应超时` : `连不上 ${host}，请检查网络或代理`);
   }
   let json = null;

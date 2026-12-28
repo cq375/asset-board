@@ -31,13 +31,18 @@ const TICKERS = {
   okx: async () => bookFromPairs((await getJson('https://www.okx.com/api/v5/market/tickers?instType=SPOT')).data.map(x => [x.instId, x.last]), '-'),
   bybit: async () => bookFromPairs((await getJson('https://api.bybit.com/v5/market/tickers?category=spot')).result.list.map(x => [x.symbol, x.lastPrice])),
   aster: async () => bookFromPairs((await getJson('https://sapi.asterdex.com/api/v1/ticker/price')).filter(x => Date.now() - x.time < 86400e3).map(x => [x.symbol, x.price])),
-  gate: async () => bookFromPairs((await getJson('https://api.gateio.ws/api/v4/spot/tickers')).map(x => [x.currency_pair, x.last]), '_'),
   bitget: async () => bookFromPairs((await getJson('https://api.bitget.com/api/v2/spot/market/tickers')).data.map(x => [x.symbol, x.lastPr])),
 };
 
 /** 一次刷新用一个 Prices，同一家的行情只拉一次。 */
 export class Prices {
   #books = new Map();
+  #pairs = new Map();
+  /** Gate 只能经服务器读，整份行情太大，所以一个币一个币地查。 */
+  #gate(s) {
+    if (!this.#pairs.has(s)) this.#pairs.set(s, isStable(s) && s !== 'SUSDE' ? 1 : getJson(`https://api.gateio.ws/api/v4/spot/tickers?currency_pair=${encodeURIComponent(s)}_USDT`).then(r => num(r[0]?.last), () => 0));
+    return this.#pairs.get(s);
+  }
   book(ex) {
     if (!this.#books.has(ex)) this.#books.set(ex, TICKERS[ex]().catch(() => new Map()));
     return this.#books.get(ex);
@@ -46,7 +51,7 @@ export class Prices {
   async of(symbol, ex = 'binance') {
     const raw = symbol.toUpperCase(), s = RENAMED[raw] || raw;
     if (s === 'USDT' || s === 'USD') return 1;
-    const own = (await this.book(ex)).get(s);
+    const own = ex === 'gate' ? await this.#gate(s) : (await this.book(ex)).get(s);
     if (own) return own;
     if (ex !== 'binance') { const b = (await this.book('binance')).get(s); if (b) return b; }
     return isStable(s) && s !== 'SUSDE' ? 1 : null;

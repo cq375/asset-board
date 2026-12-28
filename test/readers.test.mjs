@@ -177,9 +177,9 @@ test('Blockscout 补充代币：两家价格对得上才算，存款凭证和已
 
 // ---------- 经自己的服务器转发 ----------
 /** 模拟转发服务：拆开信封，按原网址找模拟返回，再包回去。 */
-const viaServer = async (r, fn) => {
+const viaServer = async (r, fn, noDirect) => {
   reset({}); relay.available = true; relay.key = 'pass'; relay.ip = '203.0.113.9';
-  routes = { '/relay': b => { seen.push({ url: b.url, method: b.method, headers: b.headers }); const all = { ...TICK, 'gateio.ws/api/v4/spot/tickers': [{ currency_pair: 'BTC_USDT', last: '50000' }, { currency_pair: 'GT_USDT', last: '10' }], ...r };
+  routes = { ...(noDirect ? {} : TICK), '/relay': b => { seen.push({ url: b.url, method: b.method, headers: b.headers }); const all = { ...TICK, 'currency_pair=BTC_USDT': [{ last: '50000' }], 'currency_pair=GT_USDT': [{ last: '10' }], ...r };
     const k = Object.keys(all).filter(x => b.url.includes(x)).sort((x, y) => y.length - x.length)[0], v = k ? all[k] : { __status: 404, label: 'NOT_FOUND' }; return { status: v.__status || 200, body: JSON.stringify(v) }; } };
   try { return await fn(); } finally { relay.available = false; relay.key = relay.ip = ''; }
 };
@@ -223,4 +223,10 @@ test('服务器转发 · Bitget：理财、资金账户、机器人、合约持�
   await viaServer(bg({ 'spot/account/assets': { __status: 400, code: '40085' }, 'v3/account/assets': ok({ assets: [{ coin: 'BTC', equity: '0.1', usdValue: '5000' }] }), 'funding-assets': ok([{ coin: 'USDT', balance: '40' }]), 'current-position': ok({ list: [] }) }), async () => assert.equal(total(await readBitget(acc, new Prices())), 5000 + 40 + 50 + 60));
   await viaServer(bg({ 'v3/account/info': { __status: 400, code: '40018' } }), () => assert.rejects(readBitget(acc, new Prices()), /203\.0\.113\.9/));
   await viaServer(bg({ 'v3/account/info': ok({ permType: 'read_and_write' }) }), () => assert.rejects(readBitget(acc, new Prices()), /交易/));
+});
+
+test('服务器转发：整份行情先由浏览器直接拿，拿不到才走服务器；密钥请求只走服务器', async () => {
+  await viaServer({}, async () => { assert.equal(await new Prices().of('BTC', 'okx'), 50000); assert.ok(!seen.some(x => x.method)); });
+  const real = globalThis.fetch; globalThis.fetch = (u, o) => (u.startsWith('/') ? real(u, o) : Promise.reject(new Error('断网')));
+  try { await viaServer(bn(), async () => { const r = await readBinance(acc, new Prices()); assert.equal(total(r), 9700); }, true); } finally { globalThis.fetch = real; }
 });
